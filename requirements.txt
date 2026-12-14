@@ -1,0 +1,10 @@
+# Core bot (2.7+ required: per-guild sync needs copy_global_to, see bot.py)
+discord.py[voice]>=2.7.1
+# discord.py 2.7.1 is incompatible with davey 0.2.x: voice encryption breaks and
+# listeners hear silence with no errors (bot still shows as "playing"). Pin until
+# discord.py supports davey 0.2 — see discord.py issues #10549 / #10557.
+davey>=0.1.0,<0.2.0
+aiohttp>=3.9.0
+python-dotenv>=1.0.0
+# Music streaming (YouTube audio extraction; needs ffmpeg on the system)
+yt-dlp

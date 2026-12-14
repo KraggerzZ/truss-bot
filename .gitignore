@@ -1,0 +1,7 @@
+.venv/
+__pycache__/
+*.pyc
+.env
+bot_config.json
+bot.log
+audio_cache/
