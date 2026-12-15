@@ -1,6 +1,6 @@
-# Epic Games Free Game Bot + Music 🎮🎵
+# Truss Bot — Free Games + Music + Movie Night 🎮🎵🎬
 
-A free, open-source Discord bot that does two things:
+A free, open-source Discord bot for gaming and movie-night servers:
 
 - **Free game alerts** — keeps your server posted on the latest **free games**
   from the Epic Games Store. Every time a new one drops, it posts a polished
@@ -8,6 +8,9 @@ A free, open-source Discord bot that does two things:
 - **Music streaming** — plays music from **YouTube links** (videos or playlists)
   or **Spotify links** (tracks, albums, playlists, `spotify.link` short links,
   and `spotify:` URIs, matched accurately on YouTube) in a voice channel.
+- **Movie night** — `/movienight` pulls movie candidates from TMDb (by genre or
+  trending), runs a button vote, announces the winner with poster/trailer, and
+  schedules the watch party as a native Discord event everyone can RSVP to.
 
 - 100% free to use and build
 - No API keys, no paid services — Epic's public store API, YouTube via yt-dlp,
@@ -38,6 +41,21 @@ A free, open-source Discord bot that does two things:
   queue something new), then leaves. Configurable via `VOICE_LINGER_SECONDS` in `.env`
   (0 = leave immediately). `/stop` always leaves at once.
 
+### Movie night
+
+- **`/movienight start`** — start a vote: optionally pick a genre (Action, Comedy, Horror,
+  …), or leave it empty for this week's trending picks. The bot fetches up to 8 candidates
+  from TMDb and posts them as numbered buttons.
+- **Button voting** — click a number to vote, click again to retract. Live counts update on
+  the vote message. Voting auto-closes after 24 hours by default (set 1–72 with the `hours`
+  option), or end early with `/movienight cancel`.
+- **Winner announcement** — the winning movie gets a polished embed: synopsis, rating,
+  runtime, poster, TMDb page, and a trailer link.
+- **Schedule the watch party** — one click on **Schedule watch night** opens a form
+  (pre-filled with the next Friday 8 PM, accepts things like "Friday 9pm" or "2026-12-19
+  21:00") and creates a Discord Scheduled Event in your server that members can RSVP to.
+  The bot needs the **Create Events** permission (included in the invite link below).
+
 ## Setup
 
 ### 1. Create the Discord bot application
@@ -57,15 +75,16 @@ Copy this URL and replace `<APPLICATION_ID>` with your application's ID
 (you'll find it under **General Information** in the Developer Portal):
 
 ```
-https://discord.com/oauth2/authorize?client_id=<APPLICATION_ID>&scope=bot&permissions=3197952
+https://discord.com/oauth2/authorize?client_id=<APPLICATION_ID>&scope=bot&permissions=17592189242368
 ```
 
-`permissions=3197952` grants exactly what the bot needs: View Channels, Send
-Messages, Attach Files, and Embed Links (free games), plus **Connect** and
-**Speak** (music).
+`permissions=17592189242368` grants exactly what the bot needs: View Channels, Send
+Messages, Attach Files, and Embed Links (free games), **Connect** and **Speak** (music),
+plus **Create Scheduled Events** (movie-night watch parties).
 
 > If the bot is already in your server, open this link again and re-authorize —
-> Discord will update the bot's permissions to include voice access.
+> Discord will update the bot's permissions (this also picks up voice access if you
+> upgraded from an older invite link).
 
 ### 3. Install ffmpeg (required for music)
 
@@ -78,7 +97,26 @@ Music playback decodes audio with ffmpeg:
 If ffmpeg is not on your PATH, set `FFMPEG_PATH` in `.env`. Free-game features
 work without ffmpeg; only music needs it.
 
-### 4. Run the bot
+### 4. Get a free TMDb API key (movie night)
+
+`/movienight` pulls movie data from [TMDb](https://www.themoviedb.org), which
+has a free tier:
+
+1. Create a free account at [themoviedb.org](https://www.themoviedb.org).
+2. Request a key at [themoviedb.org/settings/api](https://www.themoviedb.org/settings/api)
+   (choose the **Developer** role — approval is instant).
+3. Copy either the **API Key (v3 auth)** (32-character) or the **API Read Access
+   Token (v4)** (long, starts with `eyJ`) — the bot accepts both — and add it to
+   your `.env`:
+
+```bash
+TMDB_API_KEY=*** key>
+```
+
+Everything except `/movienight` works without this key; the bot logs a warning
+at startup and `/movienight start` explains what's missing.
+
+### 5. Run the bot
 
 From this folder:
 
@@ -130,7 +168,7 @@ pointing at this folder (quote the path if it contains spaces), then
 `systemctl --user daemon-reload && systemctl --user enable --now truss-bot`
 and make sure user lingering is on (`loginctl enable-linger $USER`).
 
-### 5. Set your bot's token
+### 6. Set your bot's token
 
 Copy `.env.example` to `.env` and fill in your token:
 
@@ -139,7 +177,7 @@ cp .env.example .env
 nano .env   # set DISCORD_TOKEN=...
 ```
 
-### 6. (Optional) Pick the announcement channel
+### 7. (Optional) Pick the announcement channel
 
 The bot posts to the first text channel it can send to by default. To set a
 specific channel, in Discord run:
@@ -197,6 +235,7 @@ All configuration lives in `.env` (copy from `.env.example`):
 | Variable         | Default        | Description                                             |
 | ---------------- | -------------- | ------------------------------------------------------- |
 | `DISCORD_TOKEN`  | —              | **Required.** Your bot token.                           |
+| `TMDB_API_KEY`   | —              | **Required for `/movienight`.** Free TMDb v3 API key (see setup step 4). |
 | `EPIC_LOCALE`    | `en-US`        | Store locale.                                           |
 | `EPIC_COUNTRY`   | `US`           | Store country (US gives the most complete list).        |
 | `FFMPEG_PATH`    | auto-detected  | Path to the ffmpeg binary (only if it's not on PATH).   |
@@ -237,6 +276,10 @@ embeds. Store links are built from each game's `productSlug`.
   age-restricted, or region-locked, or a Spotify link may be an unsupported type
   (such as an artist or podcast episode link rather than a track, album, or
   playlist).
+- **`/movienight start` says it needs a TMDb API key** — add `TMDB_API_KEY` to
+  `.env` (setup step 4) and restart the bot.
+- **The "Schedule watch night" button fails** — the bot lacks the Create Events
+  permission; re-authorize with the invite link from step 2.
 
 ## Running it on another machine (optional)
 
@@ -260,3 +303,5 @@ manually.
   and [yt-dlp](https://github.com/yt-dlp/yt-dlp).
 - Free game data is retrieved from Epic Games' public store API.
 - Spotify metadata is retrieved from Spotify's public embed, OpenGraph, and oEmbed endpoints.
+- Movie data is retrieved from [TMDb](https://www.themoviedb.org/) via its free API
+  (this product uses the TMDb API but is not endorsed or certified by TMDb).

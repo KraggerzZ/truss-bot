@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
 """
-Epic Games Free Game Bot + Music
---------------------------------
+Epic Games Free Game Bot + Music + Movie Night
+----------------------------------------------
 A Discord bot that keeps you posted on the latest free games from the
-Epic Games Store, and doubles as a music bot: stream tracks from YouTube
-links or Spotify links (tracks, albums, and playlists, matched on YouTube)
-straight into a voice channel.
+Epic Games Store, doubles as a music bot (YouTube/Spotify links streamed
+into a voice channel), and runs movie-night votes: pick candidates from
+TMDb, vote with buttons, and schedule the winning movie as a Discord
+Scheduled Event.
 
-100% free & open source. Uses only Epic's public, unauthenticated store
-API and public YouTube/Spotify endpoints -- no API keys, no paid services.
-Music playback requires ffmpeg and the bot process running.
+100% free & open source. Uses Epic's public unauthenticated store API,
+public YouTube/Spotify endpoints, and TMDb's free API tier -- no paid
+services. Music playback requires ffmpeg; movie night requires a free
+TMDb API key (TMDB_API_KEY in .env).
 """
 
 import argparse
@@ -22,7 +24,7 @@ import shutil
 import uuid
 from collections import deque
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import aiohttp
@@ -31,6 +33,20 @@ import yt_dlp
 from discord import app_commands
 from dotenv import load_dotenv
 
+from movie_night import (
+    DEFAULT_VOTE_HOURS,
+    GENRES,
+    MovieError,
+    MovieVote,
+    VoteView,
+    WinnerView,
+    _ts,
+    build_vote_embed,
+    build_winner_embed,
+    compute_winner,
+    fetch_candidates,
+    fetch_extras,
+)
 from spotify import (
     SpotifyError,
     SpotifyTrackMeta,
@@ -53,6 +69,10 @@ log = logging.getLogger("EpicBot")
 # Configuration
 # ---------------------------------------------------------------------------
 TOKEN = os.getenv("DISCORD_TOKEN")
+
+# Free TMDb API key for movie-night candidates. Get one at
+# https://www.themoviedb.org/settings/api (Developer role, instant).
+TMDB_API_KEY = os.getenv("TMDB_API_KEY")
 
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_FILE = BASE_DIR / "bot_config.json"
@@ -540,6 +560,7 @@ class EpicBot(discord.Client):
         self.announcement_task = None
         self.once_mode = False
         self.music_guilds = {}
+        self.movie_votes = {}  # guild_id -> active MovieVote (in-memory)
         # Clear leftover audio files from previous runs (e.g. after a crash).
         try:
             if AUDIO_CACHE_DIR.exists():
@@ -979,6 +1000,120 @@ class EpicBot(discord.Client):
         elif vc.is_connected():
             await self._disconnect_voice(gm)
 
+    # -- Movie night ---------------------------------------------------------
+    def _active_vote(self, guild):
+        """The guild's active movie vote, if any."""
+        return self.movie_votes.get(guild.id)
+
+    async def _start_vote(self, interaction, genre, hours):
+        """Fetch TMDb candidates, post the vote message, arm the end timer."""
+        guild = interaction.guild
+        if guild is None:
+            raise MovieError("Movie night commands only work inside a server.")
+        if self._active_vote(guild) is not None:
+            raise MovieError(
+                "A movie vote is already running in this server — check it with "
+                "/movienight or stop it with /movienight cancel."
+            )
+        if not TMDB_API_KEY:
+            raise MovieError(
+                "Movie night needs a free TMDb API key: register at "
+                "https://www.themoviedb.org/settings/api, add "
+                "put your key in the bot's .env file as TMDB_API_KEY and restart the bot."
+            )
+        await interaction.response.defer()
+        try:
+            candidates = await fetch_candidates(TMDB_API_KEY, genre)
+        except MovieError:
+            raise
+        except Exception as exc:
+            log.error("TMDb fetch failed: %s", exc, exc_info=True)
+            raise MovieError(
+                "Couldn't reach TMDb right now — try again in a bit."
+            ) from exc
+
+        now = datetime.now().astimezone()
+        end_time = now + timedelta(hours=hours or DEFAULT_VOTE_HOURS)
+        vote = MovieVote(
+            guild_id=guild.id,
+            channel_id=interaction.channel.id,
+            started_by=interaction.user.id,
+            started_by_name=interaction.user.display_name,
+            genre=genre,
+            candidates=candidates,
+            end_time=end_time,
+        )
+        view = VoteView(self, vote)
+        vote.view = view
+        vote.message = await interaction.channel.send(
+            embed=build_vote_embed(vote), view=view)
+        self.movie_votes[guild.id] = vote
+        vote.end_task = asyncio.create_task(self._vote_end_timer(vote))
+        await interaction.followup.send(
+            f"\U0001f3ac Vote posted — ends {_ts(end_time)} "
+            f"(<t:{int(end_time.timestamp())}:R>).",
+            ephemeral=True,
+        )
+
+    async def _vote_end_timer(self, vote):
+        """Sleep until the vote's end time, then close it."""
+        try:
+            delay = (vote.end_time - datetime.now().astimezone()).total_seconds()
+            if delay > 0:
+                await asyncio.sleep(delay)
+            await self._end_vote(vote)
+        except asyncio.CancelledError:
+            pass
+        except Exception as exc:
+            log.error("Vote end timer failed (guild %s): %s", vote.guild_id, exc)
+
+    async def _end_vote(self, vote, cancelled_by=None):
+        """Close a vote: disable the buttons, then announce the winner."""
+        if self.movie_votes.get(vote.guild_id) is not vote:
+            return  # already ended or replaced
+        self.movie_votes.pop(vote.guild_id, None)
+        if vote.end_task is not None and not vote.end_task.done():
+            vote.end_task.cancel()
+        vote.end_task = None
+
+        # Grey out the vote buttons so late clicks can't reopen anything.
+        if vote.view is not None:
+            for child in vote.view.children:
+                child.disabled = True
+            try:
+                await vote.message.edit(view=vote.view)
+            except Exception:
+                pass
+
+        guild = self.get_guild(vote.guild_id)
+        channel = guild.get_channel(vote.channel_id) if guild else None
+        if channel is None:
+            return
+
+        if cancelled_by:
+            await channel.send(
+                f"\u274c Movie vote cancelled by {cancelled_by} — "
+                "start a new one with /movienight start.")
+            return
+
+        winner_idx = compute_winner(vote)
+        if winner_idx is None:
+            await channel.send(
+                "\U0001f3ac Movie vote finished with no votes — no movie chosen. "
+                "Try /movienight start again, maybe with a genre.")
+            return
+
+        winner = vote.candidates[winner_idx]
+        extras = {"runtime": None, "poster": None, "trailer": None}
+        if TMDB_API_KEY:
+            extras.update(await fetch_extras(TMDB_API_KEY, winner))
+        await channel.send(
+            embed=build_winner_embed(vote, winner, extras),
+            view=WinnerView(self, vote, winner, extras),
+        )
+        log.info("Movie vote won by '%s' in guild %s (%d votes)",
+                 winner.title, vote.guild_id, vote.total_votes())
+
     async def on_voice_state_update(self, member, before, after):
         """Clean up music state if the bot itself gets disconnected from voice."""
         if self.user is None or member.id != self.user.id:
@@ -999,6 +1134,9 @@ class EpicBot(discord.Client):
     async def close(self):
         if self.announcement_task:
             self.announcement_task.cancel()
+        for vote in list(self.movie_votes.values()):
+            if vote.end_task is not None and not vote.end_task.done():
+                vote.end_task.cancel()
         for gm in list(self.music_guilds.values()):
             self._cancel_linger(gm)
             for task in (gm.prefetch_task, gm.play_task):
@@ -1228,7 +1366,7 @@ async def cmd_queue(interaction):
 @bot.tree.command(name="help", description="Show how to use the bot.")
 async def cmd_help(interaction):
     embed = discord.Embed(
-        title="Epic Games Free Game Bot",
+        title="Truss Bot",
         color=COLOR_FREE,
         description=(
             "I keep you posted on the latest free games from the Epic Games Store "
@@ -1241,12 +1379,81 @@ async def cmd_help(interaction):
             "\u2022 **/play** \u2014 stream a YouTube video/playlist or a Spotify track/album/playlist\n"
             "\u2022 **/queue** \u2014 what's playing and what's up next\n"
             "\u2022 **/pause**, **/resume**, **/skip**, **/stop** \u2014 playback controls\n\n"
+            "**Movie night**\n"
+            "• **/movienight start** — start a vote (pick a genre, or leave empty for trending picks)\n"
+            "• **/movienight cancel** — stop the running vote\n"
+            "Click the number buttons to vote; the winner gets a **Schedule watch "
+            "night** button that creates a Discord event.\n\n"
             "Spotify links play the YouTube match (Spotify doesn't allow bots to stream "
             "their own audio). Music needs this bot process running with ffmpeg installed."
         ),
     )
     embed.set_footer(text="Epic Games Free Game Bot \u00b7 100% free & open source")
     await interaction.response.send_message(embed=embed)
+
+# ---------------------------------------------------------------------------
+# Movie night slash commands
+# ---------------------------------------------------------------------------
+# discord.py 2.7: groups are app_commands.Group objects registered with
+# tree.add_command further down (CommandTree has no .group() decorator).
+movienight_group = app_commands.Group(
+    name="movienight",
+    description="Vote on what movie to watch together (/movienight start).",
+)
+
+
+@movienight_group.command(
+    name="start",
+    description="Start a movie vote (genre optional; default: trending picks).")
+@app_commands.describe(
+    genre="Genre to pull candidates from (empty = trending picks)",
+    hours="How long voting stays open, in hours (1-72, default 24)",
+)
+@app_commands.choices(genre=[app_commands.Choice(name=g, value=g) for g in sorted(GENRES)])
+async def cmd_movienight_start(interaction, genre: str | None = None, hours: int | None = None):
+    try:
+        if hours is not None:
+            hours = max(1, min(72, hours))  # self-validate the range
+        await bot._start_vote(interaction, genre, hours)
+    except MovieError as exc:
+        message = f"\u26a0\ufe0f {exc}"
+        if interaction.response.is_done():
+            await interaction.followup.send(message, ephemeral=True)
+        else:
+            await interaction.response.send_message(message, ephemeral=True)
+    except Exception as exc:
+        log.error("movienight start failed: %s", exc, exc_info=True)
+        message = "\u26a0\ufe0f Something went wrong — check the bot's console for details."
+        if interaction.response.is_done():
+            await interaction.followup.send(message, ephemeral=True)
+        else:
+            await interaction.response.send_message(message, ephemeral=True)
+
+
+@movienight_group.command(name="cancel", description="Cancel the running movie vote.")
+async def cmd_movienight_cancel(interaction):
+    guild = interaction.guild
+    if guild is None:
+        await interaction.response.send_message(
+            "Movie night commands only work inside a server.", ephemeral=True)
+        return
+    vote = bot._active_vote(guild)
+    if vote is None:
+        await interaction.response.send_message("No vote is running.", ephemeral=True)
+        return
+    allowed = (interaction.user.id == vote.started_by
+               or interaction.user.guild_permissions.manage_guild)
+    if not allowed:
+        await interaction.response.send_message(
+            "Only the person who started the vote (or a server admin) "
+            "can cancel it.", ephemeral=True)
+        return
+    await bot._end_vote(vote, cancelled_by=interaction.user.display_name)
+    await interaction.response.send_message("\u274c Vote cancelled.", ephemeral=True)
+
+
+bot.tree.add_command(movienight_group)
+
 
 # ---------------------------------------------------------------------------
 # Entry point
@@ -1275,6 +1482,11 @@ def main():
             "ffmpeg not found \u2014 music playback won't work. Install ffmpeg "
             "(e.g. 'sudo pacman -S ffmpeg' or 'sudo apt install ffmpeg') or set "
             "FFMPEG_PATH in .env. Free-game features still work."
+        )
+    if not TMDB_API_KEY:
+        log.warning(
+            "TMDB_API_KEY not set — /movienight won't work until you add a free "
+            "TMDb API key to .env (see README.md)."
         )
     bot.once_mode = args.once
     bot.run(TOKEN)
