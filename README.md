@@ -113,6 +113,23 @@ new game with plenty of time to claim it.
 > must be on. `--once` mode only checks free games and exits, so music does
 > not work in that mode.
 
+#### Run it as a service (survives reboots)
+
+On this machine the bot runs as a systemd **user** service, so it starts
+automatically at boot and restarts itself if it crashes:
+
+```bash
+systemctl --user status truss-bot    # check it
+systemctl --user restart truss-bot   # restart after code changes
+journalctl --user -u truss-bot -f    # follow logs (also appended to bot.log)
+```
+
+The unit lives at `~/.config/systemd/user/truss-bot.service`. To set this up
+on another machine: create that file with `WorkingDirectory`/`ExecStart`
+pointing at this folder (quote the path if it contains spaces), then
+`systemctl --user daemon-reload && systemctl --user enable --now truss-bot`
+and make sure user lingering is on (`loginctl enable-linger $USER`).
+
 ### 5. Set your bot's token
 
 Copy `.env.example` to `.env` and fill in your token:
@@ -183,6 +200,7 @@ All configuration lives in `.env` (copy from `.env.example`):
 | `EPIC_LOCALE`    | `en-US`        | Store locale.                                           |
 | `EPIC_COUNTRY`   | `US`           | Store country (US gives the most complete list).        |
 | `FFMPEG_PATH`    | auto-detected  | Path to the ffmpeg binary (only if it's not on PATH).   |
+| `VOICE_LINGER_SECONDS` | `300`   | How long the bot stays in voice after the queue empties (0 = leave at once). |
 
 Runtime settings (announcement channel, last announced games) are saved to
 `bot_config.json` automatically.
