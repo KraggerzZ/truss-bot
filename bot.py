@@ -97,8 +97,15 @@ MAX_PLAYLIST_ITEMS = 100
 # Where downloaded track audio is cached (files are deleted as tracks finish).
 AUDIO_CACHE_DIR = BASE_DIR / "audio_cache"
 
-YDL_OPTS = {"quiet": True, "no_warnings": True, "noplaylist": True}
 YDL_FLAT_OPTS = {"quiet": True, "no_warnings": True, "extract_flat": True}
+
+# How long (seconds) to stay in the voice channel after the queue empties,
+# before disconnecting. 0 = leave immediately. Override with VOICE_LINGER_SECONDS.
+VOICE_LINGER_SECONDS = int(os.getenv("VOICE_LINGER_SECONDS", "300"))
+
+# How many upcoming tracks the prefetch worker keeps downloaded at most,
+# so a huge playlist doesn't fill the disk before it's played.
+MAX_PREFETCH_AHEAD = 3
 
 
 def load_config():
@@ -279,8 +286,10 @@ class Track:
     duration: int | None = None
     requester: str = ""
     thumbnail: str | None = None
-    filepath: str | None = None     # local audio file, downloaded right before playback
+    filepath: str | None = None     # local audio file (prefetched before playback)
     spotify_meta: SpotifyTrackMeta | None = None
+    dl_future: asyncio.Future | None = None  # resolved when a prefetch download finishes
+    dl_failed: bool = False                  # True once a download attempt has failed
 
 
 def _fmt_duration(seconds):
@@ -327,6 +336,12 @@ async def _match_spotify_track_on_youtube(meta: SpotifyTrackMeta):
     raise MusicError(f"Couldn't find a matching YouTube video for '{meta.display_title}'.")
 
 
+def _is_youtube_url(url: str) -> bool:
+    """True for youtube.com / youtu.be links (used to label the source)."""
+    host = re.sub(r"^https?://", "", url, flags=re.I).split("/", 1)[0].lower()
+    return host == "youtu.be" or host.endswith("youtube.com")
+
+
 async def resolve_track(url, requester):
     """Turn a pasted link into a list of Track objects.
 
@@ -353,12 +368,14 @@ async def resolve_track(url, requester):
 
         if kind == "track":
             meta = metas[0]
-            yt_url, yt_dur, _ = await _match_spotify_track_on_youtube(meta)
+            # The YouTube match is resolved lazily by the player / prefetch
+            # worker instead of here, so /play responds without waiting on
+            # a YouTube search.
             track = Track(
-                url=yt_url,
+                url=None,
                 title=meta.display_title,
                 source="Spotify",
-                duration=yt_dur,
+                duration=meta.duration_sec,
                 requester=requester,
                 thumbnail=meta.thumbnail,
                 spotify_meta=meta,
@@ -414,18 +431,15 @@ async def resolve_track(url, requester):
             note = f" (playlist truncated to the first {MAX_PLAYLIST_ITEMS} videos)"
         return tracks, note
 
-    # Single video / anything else yt-dlp supports.
-    try:
-        info = await _yt_extract(url, YDL_OPTS)
-    except Exception as exc:
-        raise MusicError(f"Couldn't load that link: {exc}") from exc
+    # Single video / anything else yt-dlp supports. Queue it straight away
+    # without a separate extraction pass: the download resolves title and
+    # duration and fetches the audio in one step, which shaves ~2s off
+    # time-to-playback for the most common kind of request.
     track = Track(
-        url=info.get("webpage_url") or url,
-        title=info.get("title") or "Untitled",
-        source="YouTube",
-        duration=info.get("duration"),
+        url=url,
+        title="",  # filled in from the video metadata at download time
+        source="YouTube" if _is_youtube_url(url) else "Web",
         requester=requester,
-        thumbnail=info.get("thumbnail"),
     )
     return [track], None
 
@@ -445,6 +459,13 @@ def _yt_download_sync(track):
         "no_warnings": True,
         "noplaylist": True,
         "format": "bestaudio/best",
+        # Faster, more resilient downloads: parallel fragments plus bounded
+        # retries keep a flaky connection from truncating a track (which
+        # would make playback -- and the queue -- end early).
+        "concurrent_fragment_downloads": 4,
+        "retries": 5,
+        "fragment_retries": 5,
+        "socket_timeout": 15,
         "outtmpl": str(AUDIO_CACHE_DIR / f"{uuid.uuid4().hex[:8]}_%(id)s.%(ext)s"),
     }
     with yt_dlp.YoutubeDL(opts) as ydl:
@@ -477,6 +498,11 @@ class GuildMusic:
         self.channel = None          # text channel for "now playing" messages
         self.lock = asyncio.Lock()   # guards queue mutations
         self.loading: bool = False   # true while matching/downloading the next track
+        self.play_task: asyncio.Task | None = None    # background _play_next run
+        self.prefetch_task: asyncio.Task | None = None
+        self.prefetch_wake = asyncio.Event()  # set when new prefetch work arrives
+        self.linger_task: asyncio.Task | None = None
+        self.no_linger: bool = False  # True when an explicit /stop demands leaving now
 
 
 def build_now_playing_embed(track):
@@ -690,6 +716,150 @@ class EpicBot(discord.Client):
             except OSError:
                 pass
 
+    @staticmethod
+    def _purge_queue_files(gm):
+        """Delete audio files of queued (not yet played) tracks."""
+        for t in list(gm.queue):
+            if t.filepath:
+                try:
+                    os.remove(t.filepath)
+                except OSError:
+                    pass
+            t.filepath = None
+
+    async def _disconnect_voice(self, gm):
+        """Disconnect from voice, if connected (best effort)."""
+        vc = gm.guild.voice_client
+        if vc is not None and vc.is_connected():
+            try:
+                await vc.disconnect()
+            except Exception:
+                pass
+
+    # -- Fast start: prefetch + linger ---------------------------------------
+    def _cancel_linger(self, gm):
+        """Cancel a pending 'leave after idle' disconnect, if any."""
+        if gm.linger_task is not None and not gm.linger_task.done():
+            gm.linger_task.cancel()
+        gm.linger_task = None
+
+    def _schedule_prefetch(self, gm):
+        """Make sure the prefetch worker is running and knows about new work."""
+        if gm.prefetch_task is None or gm.prefetch_task.done():
+            gm.prefetch_task = asyncio.create_task(self._prefetch_loop(gm))
+        gm.prefetch_wake.set()
+
+    def _schedule_linger_disconnect(self, gm):
+        """Start (or restart) the idle timer that leaves the voice channel."""
+        self._cancel_linger(gm)
+        if VOICE_LINGER_SECONDS <= 0:
+            gm.linger_task = asyncio.create_task(self._disconnect_voice(gm))
+            return
+        gm.linger_task = asyncio.create_task(self._linger_disconnect(gm))
+
+    async def _linger_disconnect(self, gm):
+        """Wait out the linger window, then leave if the queue is still empty."""
+        try:
+            await asyncio.sleep(VOICE_LINGER_SECONDS)
+            async with gm.lock:
+                if gm.queue or gm.current:
+                    return  # something new arrived; stay connected
+            await self._disconnect_voice(gm)
+            log.info("Linger timeout in %s; left the voice channel.", gm.guild.name)
+        except asyncio.CancelledError:
+            pass
+        finally:
+            gm.linger_task = None
+
+    async def _prefetch_loop(self, gm):
+        """Download upcoming tracks in the background while the current one plays.
+
+        By the time a track reaches the front of the queue its audio is
+        usually already on disk, so playback starts almost instantly.
+        """
+        loop = asyncio.get_running_loop()
+        try:
+            while True:
+                gm.prefetch_wake.clear()
+                track = None
+                fut = None
+                async with gm.lock:
+                    vc = gm.guild.voice_client
+                    connected = vc is not None and vc.is_connected()
+                    if connected:
+                        pending = [
+                            t for t in gm.queue
+                            if not t.filepath and not t.dl_failed and t.dl_future is None
+                        ]
+                        # Don't run further ahead than MAX_PREFETCH_AHEAD.
+                        if pending and len(pending) <= MAX_PREFETCH_AHEAD:
+                            track = pending[0]
+                            fut = loop.create_future()
+                            track.dl_future = fut
+                if track is None or fut is None:
+                    await gm.prefetch_wake.wait()
+                    continue
+                try:
+                    if not track.url and track.spotify_meta is not None:
+                        yt_url, yt_dur, _ = await _match_spotify_track_on_youtube(track.spotify_meta)
+                        track.url = yt_url
+                        if not track.duration and yt_dur:
+                            track.duration = yt_dur
+                    track.filepath = await download_track_audio(track)
+                except Exception as exc:
+                    track.dl_failed = True
+                    log.warning("Prefetch failed for %s: %s", track.title or track.url, exc)
+                finally:
+                    track.dl_future = None
+                    if not fut.done():
+                        fut.set_result(None)
+        except asyncio.CancelledError:
+            pass
+        except Exception as exc:
+            log.error("Prefetch worker crashed in %s: %s", gm.guild.name, exc)
+        finally:
+            gm.prefetch_task = None
+            # Release anyone waiting on an in-flight download we won't finish.
+            for t in list(gm.queue):
+                f = t.dl_future
+                if f is not None and not f.done():
+                    f.set_result(None)
+
+    async def _ensure_track_audio(self, gm, track):
+        """Return a local audio path for a track, downloading if needed.
+
+        If the prefetch worker is already downloading this track, wait for
+        that download instead of starting a second one.
+        """
+        if track.filepath and os.path.exists(track.filepath):
+            return track.filepath
+        fut = track.dl_future
+        if fut is not None and not fut.done():
+            await fut  # prefetch in flight -- reuse its result
+            if track.filepath and os.path.exists(track.filepath):
+                return track.filepath
+            track.dl_failed = True
+            raise MusicError(f"Couldn't download the audio for **{track.title or track.url}**.")
+        if track.dl_failed:
+            raise MusicError(f"Couldn't download the audio for **{track.title or track.url}**.")
+        # Nothing in flight: resolve (Spotify -> YouTube) and download now.
+        if not track.url and track.spotify_meta is not None:
+            yt_url, yt_dur, _ = await _match_spotify_track_on_youtube(track.spotify_meta)
+            track.url = yt_url
+            if not track.duration and yt_dur:
+                track.duration = yt_dur
+        try:
+            path = await download_track_audio(track)
+            track.filepath = path
+            return path
+        except MusicError:
+            raise
+        except Exception as exc:
+            track.dl_failed = True
+            raise MusicError(
+                f"Couldn't download the audio for **{track.title or track.url}**: {exc}"
+            ) from exc
+
     def _after_cb(self, gm):
         """Callback fired by discord.py (from the audio thread) when playback ends."""
         def after(error):
@@ -720,39 +890,25 @@ class EpicBot(discord.Client):
                             log.info("Voice connection gone in %s; dropping queue.", gm.guild.name)
                         if gm.current:
                             self._delete_track_file(gm.current)
+                        self._purge_queue_files(gm)
                         gm.queue.clear()
                         gm.current = None
                         return
                     if not gm.queue:
                         break
                     track = gm.queue.popleft()
+                    gm.prefetch_wake.set()  # room for the worker to prefetch the next one
 
-                if not track.url and track.spotify_meta is not None:
-                    try:
-                        yt_url, yt_dur, _ = await _match_spotify_track_on_youtube(track.spotify_meta)
-                        track.url = yt_url
-                        if not track.duration and yt_dur:
-                            track.duration = yt_dur
-                    except MusicError as exc:
-                        log.warning("Skipping %s: %s", track.title, exc)
-                        await self._post(gm, content=f"\u26a0\ufe0f {exc}")
-                        continue
-                    except Exception as exc:
-                        log.error("Failed to match %s: %s", track.title, exc)
-                        await self._post(
-                            gm,
-                            content=f"\u26a0\ufe0f Couldn't find **{track.title}** on YouTube \u2014 skipping.",
-                        )
-                        continue
-
+                # Audio is usually already on disk thanks to the prefetch
+                # worker, so this returns almost instantly for queued tracks.
                 try:
-                    track.filepath = await download_track_audio(track)
+                    track.filepath = await self._ensure_track_audio(gm, track)
                 except MusicError as exc:
-                    log.warning("Skipping %s: %s", track.title, exc)
+                    log.warning("Skipping %s: %s", track.title or track.url, exc)
                     await self._post(gm, content=f"\u26a0\ufe0f {exc}")
                     continue
                 except Exception as exc:
-                    log.error("Failed to download %s: %s", track.title, exc)
+                    log.error("Failed to prepare %s: %s", track.title or track.url, exc)
                     await self._post(
                         gm, content="\u26a0\ufe0f Something went wrong loading that track \u2014 skipping."
                     )
@@ -762,10 +918,12 @@ class EpicBot(discord.Client):
                     vc = gm.guild.voice_client
                     if vc is None or not vc.is_connected():
                         self._delete_track_file(track)
+                        self._purge_queue_files(gm)
                         gm.queue.clear()
                         gm.current = None
                         return
                     gm.current = track
+                    self._cancel_linger(gm)
                     audio = discord.FFmpegPCMAudio(track.filepath, executable=FFMPEG_PATH or "ffmpeg")
                     try:
                         vc.play(audio, after=self._after_cb(gm))
@@ -783,33 +941,43 @@ class EpicBot(discord.Client):
                 await self._post(gm, embed=build_now_playing_embed(track))
                 return
 
-            # Queue empty -- leave the voice channel.
-            vc = gm.guild.voice_client
-            if vc is not None and vc.is_connected():
-                try:
-                    await vc.disconnect()
-                except Exception:
-                    pass
+            # Queue empty -- leave right away on an explicit /stop, otherwise
+            # linger in case someone queues something new.
+            if gm.no_linger:
+                gm.no_linger = False
+                await self._disconnect_voice(gm)
+            else:
+                if VOICE_LINGER_SECONDS > 0:
+                    mins = VOICE_LINGER_SECONDS / 60
+                    when = f"{mins:.0f} minutes" if mins >= 1 else f"{VOICE_LINGER_SECONDS} seconds"
+                    await self._post(
+                        gm,
+                        content=(
+                            f"\u2705 Queue finished \u2014 I'll hang out for {when} in case "
+                            f"you want to add more, then leave. Use /play to queue a song."
+                        ),
+                    )
+                self._schedule_linger_disconnect(gm)
         finally:
             async with gm.lock:
                 gm.loading = False
 
     async def _stop_music(self, gm):
         """Stop playback, clear the queue, and leave the voice channel."""
+        self._cancel_linger(gm)
         if gm.current:
             self._delete_track_file(gm.current)
+        self._purge_queue_files(gm)
         gm.queue.clear()
         gm.current = None
         vc = gm.guild.voice_client
         if vc is None:
             return
         if vc.is_playing() or vc.is_paused():
+            gm.no_linger = True  # /stop means leave now, don't linger
             vc.stop()  # the after-callback sees the empty queue and disconnects
         elif vc.is_connected():
-            try:
-                await vc.disconnect()
-            except Exception:
-                pass
+            await self._disconnect_voice(gm)
 
     async def on_voice_state_update(self, member, before, after):
         """Clean up music state if the bot itself gets disconnected from voice."""
@@ -818,8 +986,12 @@ class EpicBot(discord.Client):
         guild = member.guild
         gm = self.music_guilds.get(guild.id) if guild else None
         if gm and after.channel is None:
+            self._cancel_linger(gm)
+            if gm.prefetch_task is not None and not gm.prefetch_task.done():
+                gm.prefetch_task.cancel()
             if gm.current:
                 self._delete_track_file(gm.current)
+            self._purge_queue_files(gm)
             gm.queue.clear()
             gm.current = None
             log.info("Bot was disconnected from voice in %s; music state cleared.", guild.name)
@@ -828,6 +1000,10 @@ class EpicBot(discord.Client):
         if self.announcement_task:
             self.announcement_task.cancel()
         for gm in list(self.music_guilds.values()):
+            self._cancel_linger(gm)
+            for task in (gm.prefetch_task, gm.play_task):
+                if task is not None and not task.done():
+                    task.cancel()
             vc = gm.guild.voice_client
             if vc is not None and vc.is_connected():
                 try:
@@ -902,12 +1078,16 @@ async def cmd_set_channel(interaction, channel: discord.TextChannel):
 @bot.tree.command(name="play", description="Play music from a YouTube or Spotify link in your voice channel.")
 @app_commands.describe(url="A YouTube video/playlist link, or a Spotify track/album/playlist link")
 async def cmd_play(interaction, url: str):
+    gm = None
     try:
         if interaction.guild is None:
             raise MusicError("Music commands only work inside a server.")
         guild = interaction.guild
         gm = bot._guild_music(guild)
         await interaction.response.defer()
+        # Cancel any pending "leave after idle" first, so the bot can't
+        # disconnect while a request is still being processed.
+        bot._cancel_linger(gm)
         await bot._ensure_voice(interaction)
         tracks, note = await resolve_track(url, interaction.user.display_name)
         async with gm.lock:
@@ -917,44 +1097,47 @@ async def cmd_play(interaction, url: str):
             idle = (vc is None or not (vc.is_playing() or vc.is_paused())) and not gm.loading
             if idle:
                 gm.loading = True
-        if idle:
-            await bot._play_next(gm)
+        # Start downloading upcoming tracks in the background right away.
+        bot._schedule_prefetch(gm)
+        # Acknowledge immediately; playback (and any failure) is reported by
+        # the player itself via the music channel.
         first = tracks[0]
         if len(tracks) == 1:
-            if idle and gm.current is None:
-                await interaction.followup.send(
-                    f"\u26a0\ufe0f Couldn't start playback for **{first.title}**.",
-                    ephemeral=True,
-                )
-                return
+            title = first.title or first.url or "your link"
             verb = "Playing" if idle else "Queued"
             extra = " _(Spotify link \u2192 YouTube match)_" if first.source == "Spotify" else ""
             dur = f" \u00b7 {_fmt_duration(first.duration)}" if first.duration else ""
-            await interaction.followup.send(f"\u25b6\ufe0f {verb}: **{first.title}**{extra}{dur}")
+            await interaction.followup.send(f"\u25b6\ufe0f {verb}: **{title}**{extra}{dur}")
         else:
+            suffix = note or ""
             if first.source == "Spotify":
-                suffix = note or ""
                 await interaction.followup.send(
                     f"\u2795 Queued **{len(tracks)}** tracks{suffix}"
                 )
             else:
-                suffix = note or ""
                 await interaction.followup.send(
                     f"\u2795 Queued **{len(tracks)}** tracks from that playlist{suffix}"
                 )
+        if idle:
+            gm.play_task = asyncio.create_task(bot._play_next(gm))
     except MusicError as exc:
         message = f"\u26a0\ufe0f {exc}"
         if interaction.response.is_done():
             await interaction.followup.send(message, ephemeral=True)
         else:
             await interaction.response.send_message(message, ephemeral=True)
+        if gm is not None:
+            # Keep the idle-leave timer running if we're still sitting in voice.
+            bot._schedule_linger_disconnect(gm)
     except Exception as exc:
         log.error("play command failed: %s", exc, exc_info=True)
-        message = "\u26a0\ufe0f Something went wrong \u2014 check the bot's console for details."
+        message = "\u26a0\ufe0f Something went wrong — check the bot's console for details."
         if interaction.response.is_done():
             await interaction.followup.send(message, ephemeral=True)
         else:
             await interaction.response.send_message(message, ephemeral=True)
+        if gm is not None:
+            bot._schedule_linger_disconnect(gm)
 
 
 @bot.tree.command(name="pause", description="Pause the current track.")
@@ -999,7 +1182,8 @@ async def cmd_stop(interaction):
     gm = bot._guild_music(guild)
     vc = guild.voice_client
     playing = vc is not None and (vc.is_playing() or vc.is_paused())
-    if not playing and not gm.queue:
+    connected = vc is not None and vc.is_connected()
+    if not playing and not gm.queue and not connected:
         await interaction.response.send_message("I'm not playing anything right now.", ephemeral=True)
         return
     await bot._stop_music(gm)

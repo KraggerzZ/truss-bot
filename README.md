@@ -27,13 +27,16 @@ A free, open-source Discord bot that does two things:
 
 - **`/play <link>`** — queue and play a YouTube video/playlist or a Spotify track, album, or playlist
 - **Queue playback** — tracks play in order, with a "Now playing" embed (art, requester, duration)
+- **Fast starts** — upcoming tracks are pre-downloaded in the background while the current song plays, so the next track begins almost instantly; `/play` acknowledges immediately instead of waiting on downloads
 - **Playback controls** — `/pause`, `/resume`, `/skip`, `/stop`, `/queue`
 - **Spotify → YouTube matching** — Spotify doesn't allow bots to stream its own DRM-protected
   audio, so the bot reads track/album/playlist metadata (title, artists, duration, artwork) from
   Spotify's public endpoints and scores the top YouTube search results to play the matching
   official audio/video
 - **Playlists** — YouTube and Spotify playlists/albums are queued whole (capped at 100 tracks per paste)
-- The bot leaves the voice channel automatically when the queue runs out
+- The bot lingers in the voice channel for ~5 minutes after the queue runs out (in case you
+  queue something new), then leaves. Configurable via `VOICE_LINGER_SECONDS` in `.env`
+  (0 = leave immediately). `/stop` always leaves at once.
 
 ## Setup
 
