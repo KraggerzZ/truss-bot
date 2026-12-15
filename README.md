@@ -6,11 +6,12 @@ A free, open-source Discord bot that does two things:
   from the Epic Games Store. Every time a new one drops, it posts a polished
   update — game image, title, claim window, and a link straight to the store page.
 - **Music streaming** — plays music from **YouTube links** (videos or playlists)
-  or **Spotify track links** (matched on YouTube) in a voice channel.
+  or **Spotify links** (tracks, albums, playlists, `spotify.link` short links,
+  and `spotify:` URIs, matched accurately on YouTube) in a voice channel.
 
 - 100% free to use and build
 - No API keys, no paid services — Epic's public store API, YouTube via yt-dlp,
-  and Spotify's public oEmbed endpoint
+  and Spotify's public embed/OpenGraph/oEmbed endpoints
 - Automatic announcements + slash commands for lookups and playback
 
 ## Features
@@ -24,13 +25,14 @@ A free, open-source Discord bot that does two things:
 
 ### Music
 
-- **`/play <link>`** — queue and play a YouTube video, a YouTube playlist, or a Spotify track
+- **`/play <link>`** — queue and play a YouTube video/playlist or a Spotify track, album, or playlist
 - **Queue playback** — tracks play in order, with a "Now playing" embed (art, requester, duration)
 - **Playback controls** — `/pause`, `/resume`, `/skip`, `/stop`, `/queue`
-- **Spotify → YouTube matching** — Spotify doesn't allow bots to stream its own audio, so the
-  bot reads the track's metadata from Spotify's public oEmbed endpoint and plays the YouTube
-  version of the same track
-- **Playlists** — YouTube playlists are queued whole (capped at 100 videos per paste)
+- **Spotify → YouTube matching** — Spotify doesn't allow bots to stream its own DRM-protected
+  audio, so the bot reads track/album/playlist metadata (title, artists, duration, artwork) from
+  Spotify's public endpoints and scores the top YouTube search results to play the matching
+  official audio/video
+- **Playlists** — YouTube and Spotify playlists/albums are queued whole (capped at 100 tracks per paste)
 - The bot leaves the voice channel automatically when the queue runs out
 
 ## Setup
@@ -134,7 +136,7 @@ specific channel, in Discord run:
 
 | Command                  | What it does                                              |
 | ------------------------ | --------------------------------------------------------- |
-| `/play <url>`            | Queue and play a YouTube video/playlist or Spotify track  |
+| `/play <url>`            | Queue and play a YouTube video/playlist or Spotify track/album/playlist |
 | `/queue`                 | Show the current track and what's up next                 |
 | `/pause` / `/resume`     | Pause / resume playback                                   |
 | `/skip`                  | Skip the current track                                    |
@@ -146,11 +148,13 @@ specific channel, in Discord run:
   (Google's CDN rejects direct stream URLs fetched by other tools with a 403),
   ffmpeg decodes it, and discord.py streams it to the voice channel. The file
   is deleted as soon as the track finishes.
-- **Spotify track links** — the bot fetches the track title and artwork from
-  Spotify's public oEmbed endpoint (`open.spotify.com/oembed` — no account or
-  API key needed), searches YouTube for the same track, and plays that.
-  Spotify **album/playlist** links are not supported (resolving those needs
-  Spotify API credentials) — use a single track link.
+- **Spotify links (tracks, albums, playlists)** — the bot reads track titles,
+  artists, durations, and artwork from Spotify's public embed endpoint (with
+  OpenGraph and oEmbed fallbacks — no account or API key needed), then searches
+  YouTube and scores the top results by artist, title, duration, and official
+  audio/channel signals to pick the right video. Album and playlist tracks are
+  matched lazily as each song comes up in the queue (Spotify embeds expose up
+  to 100 tracks per album/playlist).
 - Each server has its own independent queue; the "Now playing" messages are
   posted in the channel where you used `/play`.
 
@@ -158,8 +162,8 @@ specific channel, in Discord run:
 
 - Music works only while the bot process is running (your computer on).
 - Spotify streams always play as the YouTube match — Spotify's own audio cannot
-  be streamed by bots (DRM/API restriction). This is a platform limit, not a
-  bug in this bot.
+  be streamed directly by bots (streams are DRM-encrypted and the Web API does
+  not expose full-track audio). This is a platform limit, not a bug in this bot.
 - Some YouTube videos (age-restricted, region-locked, or private) can't be
   extracted; the bot posts an error and skips to the next track.
 - If you later host the bot on a VPS: YouTube often blocks audio extraction
@@ -209,8 +213,9 @@ embeds. Store links are built from each game's `productSlug`.
 - **"Join a voice channel first"** — you must be in a voice channel when using
   `/play`.
 - **A track gets skipped with an error** — the video may be private,
-  age-restricted, or region-locked, or the link was a Spotify album/playlist
-  (only single Spotify tracks are supported).
+  age-restricted, or region-locked, or a Spotify link may be an unsupported type
+  (such as an artist or podcast episode link rather than a track, album, or
+  playlist).
 
 ## Running it on another machine (optional)
 
@@ -233,4 +238,4 @@ manually.
 - Built with [discord.py](https://discord.py/), [aiohttp](https://aiohttp.org/),
   and [yt-dlp](https://github.com/yt-dlp/yt-dlp).
 - Free game data is retrieved from Epic Games' public store API.
-- Spotify metadata is retrieved from Spotify's public oEmbed endpoint.
+- Spotify metadata is retrieved from Spotify's public embed, OpenGraph, and oEmbed endpoints.
