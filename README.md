@@ -11,6 +11,9 @@ A free, open-source Discord bot for gaming and movie-night servers:
 - **Movie night** — `/movienight` pulls movie candidates from TMDb (by genre or
   trending), runs a button vote, announces the winner with poster/trailer, and
   schedules the watch party as a native Discord event everyone can RSVP to.
+- **Game night** — `/gamenight` helps members pick a game to play together:
+  co-op, party, surprise, or free browser-game modes, the same button voting
+  and Discord-event scheduling as movie night. Browser mode needs no API key.
 
 - 100% free to use and build
 - No API keys, no paid services — Epic's public store API, YouTube via yt-dlp,
@@ -55,6 +58,24 @@ A free, open-source Discord bot for gaming and movie-night servers:
   (pre-filled with the next Friday 8 PM, accepts things like "Friday 9pm" or "2026-12-19
   21:00") and creates a Discord Scheduled Event in your server that members can RSVP to.
   The bot needs the **Create Events** permission (included in the invite link below).
+
+### Game night
+
+- **`/gamenight start`** — start a vote in one of four modes:
+  - **coop** — highly-rated co-op games from RAWG (optionally filtered by genre)
+  - **party** — party / local-multiplayer games from RAWG
+  - **browser** — free games that run in a browser with no downloads (Among Us,
+    Codenames, Gartic Phone, Skribbl.io, Krunker, and more). Needs no API key.
+  - **surprise** — top-rated picks across genres when nobody wants to steer
+- **Button voting** — same as movie night: click a number to vote, click again
+  to retract, auto-closes after 24 hours (set 1–72 with `hours`), or end early
+  with `/gamenight cancel`.
+- **Winner announcement** — cover art, RAWG rating, tags, platforms, and links
+  (RAWG page / official site; a direct play link for browser games).
+- **Schedule game night** — one click creates a Discord Scheduled Event, same
+  form as movie night.
+- Co-op/party/surprise modes need a free RAWG API key (`RAWG_API_KEY` in `.env`,
+  instant at <https://rawg.io/apidocs>). Browser mode works without any key.
 
 ## Setup
 

@@ -1,17 +1,18 @@
 #!/usr/bin/env python3
 """
-Epic Games Free Game Bot + Music + Movie Night
-----------------------------------------------
+Epic Games Free Game Bot + Music + Movie Night + Game Night
+-----------------------------------------------------------
 A Discord bot that keeps you posted on the latest free games from the
 Epic Games Store, doubles as a music bot (YouTube/Spotify links streamed
-into a voice channel), and runs movie-night votes: pick candidates from
-TMDb, vote with buttons, and schedule the winning movie as a Discord
-Scheduled Event.
+into a voice channel), runs movie-night votes (TMDb candidates, button
+vote, scheduled watch party), and runs game-night votes: pick co-op,
+party, surprise, or free browser games, vote with buttons, and schedule
+the winning game as a Discord Scheduled Event.
 
 100% free & open source. Uses Epic's public unauthenticated store API,
-public YouTube/Spotify endpoints, and TMDb's free API tier -- no paid
-services. Music playback requires ffmpeg; movie night requires a free
-TMDb API key (TMDB_API_KEY in .env).
+public YouTube/Spotify endpoints, TMDb's free API tier (TMDB_API_KEY in
+.env) and RAWG's free API tier (RAWG_API_KEY in .env; game night's
+browser mode works without any key). Music playback requires ffmpeg.
 """
 
 import argparse
@@ -33,6 +34,19 @@ import yt_dlp
 from discord import app_commands
 from dotenv import load_dotenv
 
+from game_night import (
+    GAME_GENRES,
+    GAME_MODES,
+    GameError,
+    GameVote,
+    GameVoteView,
+    GameWinnerView,
+    build_vote_embed as build_game_vote_embed,
+    build_winner_embed as build_game_winner_embed,
+    compute_winner as compute_game_winner,
+    fetch_candidates as fetch_game_candidates,
+    fetch_extras as fetch_game_extras,
+)
 from movie_night import (
     DEFAULT_VOTE_HOURS,
     GENRES,
@@ -73,6 +87,11 @@ TOKEN = os.getenv("DISCORD_TOKEN")
 # Free TMDb API key for movie-night candidates. Get one at
 # https://www.themoviedb.org/settings/api (Developer role, instant).
 TMDB_API_KEY = os.getenv("TMDB_API_KEY")
+
+# Free RAWG API key for game-night candidates (coop/party/surprise modes).
+# Get one at https://rawg.io/apidocs (instant, free, non-commercial).
+# Game night's browser mode works without any key.
+RAWG_API_KEY = os.getenv("RAWG_API_KEY")
 
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_FILE = BASE_DIR / "bot_config.json"
@@ -593,6 +612,7 @@ class EpicBot(discord.Client):
         self.once_mode = False
         self.music_guilds = {}
         self.movie_votes = {}  # guild_id -> active MovieVote (in-memory)
+        self.game_votes = {}   # guild_id -> active GameVote (in-memory)
         # Clear leftover audio files from previous runs (e.g. after a crash).
         try:
             if AUDIO_CACHE_DIR.exists():
@@ -1150,6 +1170,125 @@ class EpicBot(discord.Client):
         log.info("Movie vote won by '%s' in guild %s (%d votes)",
                  winner.title, vote.guild_id, vote.total_votes())
 
+    # -- Game night ----------------------------------------------------------
+    def _active_game_vote(self, guild):
+        """The guild's active game vote, if any."""
+        return self.game_votes.get(guild.id)
+
+    async def _start_game_vote(self, interaction, mode, genre, hours):
+        """Fetch RAWG/browser candidates, post the vote, arm the end timer."""
+        guild = interaction.guild
+        if guild is None:
+            raise GameError("Game night commands only work inside a server.")
+        if self._active_game_vote(guild) is not None:
+            raise GameError(
+                "A game vote is already running in this server — check it "
+                "with /gamenight or stop it with /gamenight cancel."
+            )
+        if mode not in GAME_MODES:
+            raise GameError(f"Unknown mode '{mode}'.")
+        if mode != "browser" and not RAWG_API_KEY:
+            raise GameError(
+                f"{GAME_MODES[mode][0]} mode needs a free RAWG API key: "
+                "register at https://rawg.io/apidocs, add it to the bot's "
+                ".env file as RAWG_API_KEY and restart the bot. (Browser "
+                "mode works without any key.)"
+            )
+        await interaction.response.defer()
+        try:
+            candidates = await fetch_game_candidates(RAWG_API_KEY, mode, genre)
+        except GameError:
+            raise
+        except Exception as exc:
+            log.error("RAWG fetch failed: %s", exc, exc_info=True)
+            raise GameError(
+                "Couldn't reach RAWG right now — try again in a bit."
+            ) from exc
+
+        now = datetime.now().astimezone()
+        end_time = now + timedelta(hours=hours or DEFAULT_VOTE_HOURS)
+        vote = GameVote(
+            guild_id=guild.id,
+            channel_id=interaction.channel.id,
+            started_by=interaction.user.id,
+            started_by_name=interaction.user.display_name,
+            mode=mode,
+            genre=genre,
+            candidates=candidates,
+            end_time=end_time,
+        )
+        view = GameVoteView(self, vote)
+        vote.view = view
+        vote.message = await interaction.channel.send(
+            embed=build_game_vote_embed(vote), view=view)
+        self.game_votes[guild.id] = vote
+        vote.end_task = asyncio.create_task(self._game_vote_end_timer(vote))
+        await interaction.followup.send(
+            f"\U0001f3ae Vote posted — ends {_ts(end_time)} "
+            f"(<t:{int(end_time.timestamp())}:R>).",
+            ephemeral=True,
+        )
+
+    async def _game_vote_end_timer(self, vote):
+        """Sleep until the vote's end time, then close it."""
+        try:
+            delay = (vote.end_time - datetime.now().astimezone()).total_seconds()
+            if delay > 0:
+                await asyncio.sleep(delay)
+            await self._end_game_vote(vote)
+        except asyncio.CancelledError:
+            pass
+        except Exception as exc:
+            log.error("Game vote end timer failed (guild %s): %s",
+                      vote.guild_id, exc)
+
+    async def _end_game_vote(self, vote, cancelled_by=None):
+        """Close a game vote: disable the buttons, then announce the winner."""
+        if self.game_votes.get(vote.guild_id) is not vote:
+            return  # already ended or replaced
+        self.game_votes.pop(vote.guild_id, None)
+        if vote.end_task is not None and not vote.end_task.done():
+            vote.end_task.cancel()
+        vote.end_task = None
+
+        # Grey out the vote buttons so late clicks can't reopen anything.
+        if vote.view is not None:
+            for child in vote.view.children:
+                child.disabled = True
+            try:
+                await vote.message.edit(view=vote.view)
+            except Exception:
+                pass
+
+        guild = self.get_guild(vote.guild_id)
+        channel = guild.get_channel(vote.channel_id) if guild else None
+        if channel is None:
+            return
+
+        if cancelled_by:
+            await channel.send(
+                f"\u274c Game vote cancelled by {cancelled_by} — "
+                "start a new one with /gamenight start.")
+            return
+
+        winner_idx = compute_game_winner(vote)
+        if winner_idx is None:
+            await channel.send(
+                "\U0001f3ae Game vote finished with no votes — no game "
+                "chosen. Try /gamenight start again, maybe another mode.")
+            return
+
+        winner = vote.candidates[winner_idx]
+        extras = {"description": None, "screenshots": [], "website": None}
+        if RAWG_API_KEY and not winner.browser:
+            extras.update(await fetch_game_extras(RAWG_API_KEY, winner))
+        await channel.send(
+            embed=build_game_winner_embed(vote, winner, extras),
+            view=GameWinnerView(self, vote, winner, extras),
+        )
+        log.info("Game vote won by '%s' in guild %s (%d votes)",
+                 winner.name, vote.guild_id, vote.total_votes())
+
     async def on_voice_state_update(self, member, before, after):
         """Clean up music state if the bot itself gets disconnected from voice."""
         if self.user is None or member.id != self.user.id:
@@ -1171,6 +1310,9 @@ class EpicBot(discord.Client):
         if self.announcement_task:
             self.announcement_task.cancel()
         for vote in list(self.movie_votes.values()):
+            if vote.end_task is not None and not vote.end_task.done():
+                vote.end_task.cancel()
+        for vote in list(self.game_votes.values()):
             if vote.end_task is not None and not vote.end_task.done():
                 vote.end_task.cancel()
         for gm in list(self.music_guilds.values()):
@@ -1420,6 +1562,13 @@ async def cmd_help(interaction):
             "• **/movienight cancel** — stop the running vote\n"
             "Click the number buttons to vote; the winner gets a **Schedule watch "
             "night** button that creates a Discord event.\n\n"
+            "**Game night**\n"
+            "• **/gamenight start** — vote on a game to play together: coop, party, "
+            "browser (free, no downloads) or surprise mode\n"
+            "• **/gamenight cancel** — stop the running vote\n"
+            "Same button voting as movie night; the winner gets a **Schedule game "
+            "night** button. Co-op/party/surprise need a free RAWG key (RAWG_API_KEY "
+            "in .env); browser mode works without one.\n\n"
             "Spotify links play the YouTube match (Spotify doesn't allow bots to stream "
             "their own audio). Music needs this bot process running with ffmpeg installed."
         ),
@@ -1492,6 +1641,78 @@ bot.tree.add_command(movienight_group)
 
 
 # ---------------------------------------------------------------------------
+# Game night slash commands
+# ---------------------------------------------------------------------------
+gamenight_group = app_commands.Group(
+    name="gamenight",
+    description="Vote on what game to play together (/gamenight start).",
+)
+
+
+@gamenight_group.command(
+    name="start",
+    description="Start a game vote (mode: coop, party, browser, surprise).")
+@app_commands.describe(
+    mode="What to pick from: coop (co-op games), party (party/local), "
+         "browser (free browser games, no key needed), surprise (top-rated)",
+    genre="Genre to pull candidates from (coop/party/surprise only)",
+    hours="How long voting stays open, in hours (1-72, default 24)",
+)
+@app_commands.choices(
+    mode=[app_commands.Choice(name=f"{label} ({key})", value=key)
+          for key, (label, _) in GAME_MODES.items()],
+    genre=[app_commands.Choice(name=g, value=g) for g in sorted(GAME_GENRES)],
+)
+async def cmd_gamenight_start(interaction, mode: str = "coop",
+                              genre: str | None = None,
+                              hours: int | None = None):
+    try:
+        if hours is not None:
+            hours = max(1, min(72, hours))  # self-validate the range
+        await bot._start_game_vote(interaction, mode, genre, hours)
+    except (GameError, MovieError) as exc:
+        message = f"\u26a0\ufe0f {exc}"
+        if interaction.response.is_done():
+            await interaction.followup.send(message, ephemeral=True)
+        else:
+            await interaction.response.send_message(message, ephemeral=True)
+    except Exception as exc:
+        log.error("gamenight start failed: %s", exc, exc_info=True)
+        message = "\u26a0\ufe0f Something went wrong — check the bot's console for details."
+        if interaction.response.is_done():
+            await interaction.followup.send(message, ephemeral=True)
+        else:
+            await interaction.response.send_message(message, ephemeral=True)
+
+
+@gamenight_group.command(name="cancel", description="Cancel the running game vote.")
+async def cmd_gamenight_cancel(interaction):
+    guild = interaction.guild
+    if guild is None:
+        await interaction.response.send_message(
+            "Game night commands only work inside a server.", ephemeral=True)
+        return
+    vote = bot._active_game_vote(guild)
+    if vote is None:
+        await interaction.response.send_message("No game vote is running.",
+                                                ephemeral=True)
+        return
+    allowed = (interaction.user.id == vote.started_by
+               or interaction.user.guild_permissions.manage_guild)
+    if not allowed:
+        await interaction.response.send_message(
+            "Only the person who started the vote (or a server admin) "
+            "can cancel it.", ephemeral=True)
+        return
+    await bot._end_game_vote(vote, cancelled_by=interaction.user.display_name)
+    await interaction.response.send_message("\u274c Game vote cancelled.",
+                                            ephemeral=True)
+
+
+bot.tree.add_command(gamenight_group)
+
+
+# ---------------------------------------------------------------------------
 # Entry point
 # ---------------------------------------------------------------------------
 def _parse_args():
@@ -1523,6 +1744,12 @@ def main():
         log.warning(
             "TMDB_API_KEY not set — /movienight won't work until you add a free "
             "TMDb API key to .env (see README.md)."
+        )
+    if not RAWG_API_KEY:
+        log.warning(
+            "RAWG_API_KEY not set — /gamenight coop/party/surprise modes won't "
+            "work until you add a free RAWG key to .env (browser mode still "
+            "works, see README.md)."
         )
     bot.once_mode = args.once
     bot.run(TOKEN)
