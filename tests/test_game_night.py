@@ -151,6 +151,8 @@ class TestFetchCandidates(unittest.TestCase):
             game_night._rawg_get = orig
         self.assertEqual(len(cands), 6)
         self.assertNotIn("tags", fake.calls[0][1])
+        # Surprise orders by -added (mainstream picks), not -rating.
+        self.assertEqual(fake.calls[0][1]["ordering"], "-added")
 
 
 class TestBrowserMode(unittest.TestCase):

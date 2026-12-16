@@ -80,8 +80,12 @@ GAME_GENRES = {
 MAX_CANDIDATES = 8
 
 # Quality floors (RAWG rating count) tried in order until we have enough.
-_RATINGS_FLOORS = {"coop": (100, 30, 0), "party": (100, 30, 0),
-                   "surprise": (500, 100, 0)}
+# RAWG's -rating ordering surfaces obscure high-rated games with a handful of
+# ratings, so the ratings-count floor is the real quality gate. Surprise mode
+# orders by -added instead (recently-added mainstream titles).
+_RATINGS_FLOORS = {"coop": (500, 100, 0), "party": (100, 30, 0),
+                   "surprise": (100, 0)}
+_ORDERING = {"coop": "-rating", "party": "-rating", "surprise": "-added"}
 
 # Runtime tag-id cache: slug -> id (or slug itself if resolution fails).
 _tag_cache: dict = {}
@@ -268,7 +272,7 @@ async def fetch_candidates(api_key, mode, genre=None, limit=MAX_CANDIDATES,
         tag_id = str(await _resolve_tag(api_key, tag)) if tag else None
         for floor in floors:
             params = {
-                "ordering": "-rating",
+                "ordering": _ORDERING[mode],
                 "exclude_additions": "true",
                 "dates": f"1970-01-01,{today}",
                 "page_size": 40,
@@ -282,7 +286,7 @@ async def fetch_candidates(api_key, mode, genre=None, limit=MAX_CANDIDATES,
                 if not entry.get("id") or entry["id"] in seen:
                     continue
                 cand = _normalize_candidate(entry)
-                if not cand or (cand.rating or 0) < 3.0:
+                if not cand or (cand.rating or 0) < 3.5:
                     continue
                 if floor and cand.ratings_count < floor:
                     continue
