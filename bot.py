@@ -464,6 +464,20 @@ async def resolve_track(url, requester):
     return [track], None
 
 
+def _is_unavailable_error(exc) -> bool:
+    """True when yt-dlp failed because the video itself is gone (deleted,
+    private, or region-locked) -- as opposed to a network/temporary error."""
+    msg = str(exc).lower()
+    return any(m in msg for m in (
+        "video unavailable",
+        "this video is not available",
+        "has been removed",
+        "is private",
+        "not available in your country",
+        "members-only",
+    ))
+
+
 def _yt_download_sync(track):
     """Download a track's audio to a local file and return its path.
 
@@ -489,7 +503,25 @@ def _yt_download_sync(track):
         "outtmpl": str(AUDIO_CACHE_DIR / f"{uuid.uuid4().hex[:8]}_%(id)s.%(ext)s"),
     }
     with yt_dlp.YoutubeDL(opts) as ydl:
-        info = ydl.extract_info(track.url, download=True)
+        try:
+            info = ydl.extract_info(track.url, download=True)
+        except Exception as exc:
+            # Playlist entries sometimes point at videos that were deleted,
+            # made private, or region-locked since the playlist was made.
+            # Fall back to a YouTube search on the title so one dead entry
+            # doesn't drop a song from the queue.
+            if not (track.title and _is_unavailable_error(exc)):
+                raise
+            log.info(
+                "Video unavailable for '%s' \u2014 trying a YouTube search fallback.",
+                track.title,
+            )
+            try:
+                info = ydl.extract_info(f"ytsearch1:{track.title}", download=True)
+            except Exception:
+                raise exc
+            if info.get("webpage_url"):
+                track.url = info["webpage_url"]
         downloads = info.get("requested_downloads") or []
         path = downloads[0].get("filepath") if downloads else info.get("filepath")
         if not path:
@@ -812,8 +844,12 @@ class EpicBot(discord.Client):
                             t for t in gm.queue
                             if not t.filepath and not t.dl_failed and t.dl_future is None
                         ]
-                        # Don't run further ahead than MAX_PREFETCH_AHEAD.
-                        if pending and len(pending) <= MAX_PREFETCH_AHEAD:
+                        # Cap how far ahead we download: count tracks already
+                        # on disk but not played yet. Comparing against the
+                        # whole undownloaded backlog instead would never fire
+                        # for playlists longer than MAX_PREFETCH_AHEAD.
+                        downloaded_ahead = sum(1 for t in gm.queue if t.filepath)
+                        if pending and downloaded_ahead + 1 <= MAX_PREFETCH_AHEAD:
                             track = pending[0]
                             fut = loop.create_future()
                             track.dl_future = fut
