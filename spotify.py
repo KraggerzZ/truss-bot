@@ -31,6 +31,32 @@ SPOTIFY_SHORT_RE = re.compile(
     re.IGNORECASE,
 )
 
+# URL detection patterns for distinguishing links from plain-text song searches.
+_HTTP_URL_RE = re.compile(r"^https?://\S+$", re.IGNORECASE)
+_KNOWN_MEDIA_HOST_RE = re.compile(
+    r"^(?:www\.|m\.|music\.)?(?:youtube\.com|youtu\.be|soundcloud\.com|vimeo\.com|"
+    r"bandcamp\.com|twitch\.tv|dailymotion\.com)(?:/\S*)?$",
+    re.IGNORECASE,
+)
+_DOMAIN_PATH_RE = re.compile(
+    r"^(?:www\.)?[a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z]{2,}(?::\d+)?/\S+$",
+    re.IGNORECASE,
+)
+
+_SHORT_QUERY_KEYWORDS = ("short", "shorts", "clip", "intro", "skit")
+_LONG_QUERY_KEYWORDS = (
+    "mix",
+    "album",
+    "full",
+    "hour",
+    "hours",
+    "live",
+    "set",
+    "concert",
+    "podcast",
+    "playlist",
+)
+
 _NEXT_DATA_RE = re.compile(
     r'<script[^>]+id=["\']__NEXT_DATA__["\'][^>]*>(.*?)</script>',
     re.DOTALL | re.IGNORECASE,
@@ -106,6 +132,18 @@ class SpotifyTrackMeta:
         if self.artists:
             return f"{self.artist_str} - {self.title}"
         return self.title
+
+
+def is_url(raw: str) -> bool:
+    """Return True if raw looks like a URL rather than a plain-text song search."""
+    text = (raw or "").strip()
+    if not text or any(ch.isspace() for ch in text):
+        return False
+    return bool(
+        _HTTP_URL_RE.match(text)
+        or _KNOWN_MEDIA_HOST_RE.match(text)
+        or _DOMAIN_PATH_RE.match(text)
+    )
 
 
 def is_spotify_input(raw: str) -> bool:
@@ -591,5 +629,92 @@ def pick_best_youtube_match(entries: list[dict], meta: SpotifyTrackMeta) -> dict
     best_idx = max(
         range(len(playable)),
         key=lambda i: score_youtube_candidate(playable[i], meta, rank=i),
+    )
+    return playable[best_idx]
+
+
+def score_text_search_candidate(entry: dict, query: str, rank: int = 0) -> float:
+    """Score a flat yt-dlp search entry against a plain-text song search query."""
+    cand_title = entry.get("title") or ""
+    cand_channel = entry.get("channel") or entry.get("uploader") or ""
+    cand_dur = entry.get("duration")
+
+    if entry.get("is_live") or entry.get("live_status") in ("is_live", "is_upcoming"):
+        return -100.0
+
+    score = 0.0
+    query_norm = _normalize_text(query)
+    cand_title_norm = _normalize_text(cand_title)
+    chan_stripped = re.sub(r"\s*-\s*topic$", "", cand_channel, flags=re.IGNORECASE)
+    chan_stripped = re.sub(r"vevo$", "", chan_stripped.strip(), flags=re.IGNORECASE)
+    cand_chan_norm = _normalize_text(chan_stripped)
+    cand_chan_compact = cand_chan_norm.replace(" ", "")
+
+    # 1. Duration sanity guards (avoid Shorts/clips and long mixes unless requested).
+    if cand_dur is not None:
+        dur = float(cand_dur)
+        if dur < 30 and not any(_phrase_in_text(w, query_norm) for w in _SHORT_QUERY_KEYWORDS):
+            score -= 70.0
+        elif dur > 900 and not any(_phrase_in_text(w, query_norm) for w in _LONG_QUERY_KEYWORDS):
+            score -= 40.0
+
+    # 2. Token coverage across title and channel (including compact VEVO names).
+    q_tokens = _tokenize(query)
+    title_tokens = _tokenize(cand_title)
+    chan_tokens = _tokenize(cand_chan_norm)
+    combined_hits = {
+        t
+        for t in q_tokens
+        if t in title_tokens or t in chan_tokens or (len(t) >= 3 and t in cand_chan_compact)
+    }
+    if q_tokens:
+        title_recall = len(q_tokens & title_tokens) / len(q_tokens)
+        combined_recall = len(combined_hits) / len(q_tokens)
+        if combined_recall == 0:
+            score -= 50.0
+        else:
+            score += 40.0 * title_recall + 25.0 * combined_recall
+            if combined_recall == 1.0:
+                score += 15.0
+
+    # 3. Official studio audio / artist channel bonuses.
+    cand_chan_lower = cand_channel.strip().lower()
+    cand_title_lower = cand_title.lower()
+    if cand_chan_lower.endswith("- topic"):
+        score += 20.0
+    if "vevo" in cand_chan_lower:
+        score += 14.0
+    if "official audio" in cand_title_lower or "provided to youtube" in cand_title_lower:
+        score += 16.0
+    elif "official music video" in cand_title_lower or "official video" in cand_title_lower:
+        score += 12.0
+    elif "official lyric" in cand_title_lower:
+        score += 6.0
+
+    # 4. Penalize mismatched variants (unwanted extras OR missing requested variants).
+    variant_penalty = 0.0
+    for phrase in UNWANTED_VARIANTS:
+        in_cand = _phrase_in_text(phrase, cand_title_norm)
+        in_query = _phrase_in_text(phrase, query_norm)
+        if in_cand != in_query:
+            variant_penalty -= 25.0
+            if variant_penalty <= -60.0:
+                variant_penalty = -60.0
+                break
+    score += variant_penalty
+
+    # 5. Search rank decay.
+    score -= 3.5 * rank
+    return score
+
+
+def pick_best_text_search_match(entries: list[dict], query: str) -> dict | None:
+    """Return the highest-scoring playable YouTube entry for a text query, or None."""
+    playable = [e for e in (entries or []) if isinstance(e, dict) and (e.get("url") or e.get("id"))]
+    if not playable:
+        return None
+    best_idx = max(
+        range(len(playable)),
+        key=lambda i: score_text_search_candidate(playable[i], query, rank=i),
     )
     return playable[best_idx]

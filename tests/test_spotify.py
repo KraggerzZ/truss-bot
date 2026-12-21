@@ -8,10 +8,13 @@ from spotify import (
     SpotifyTrackMeta,
     build_youtube_search_queries,
     is_spotify_input,
+    is_url,
     parse_spotify_embed_html,
     parse_spotify_input,
     parse_spotify_og_html,
+    pick_best_text_search_match,
     pick_best_youtube_match,
+    score_text_search_candidate,
     score_youtube_candidate,
 )
 
@@ -312,6 +315,141 @@ class TestYouTubeMatching(unittest.TestCase):
         ]
         best = pick_best_youtube_match(entries, meta)
         self.assertEqual(best["id"], "good1")
+
+
+class TestUrlAndTextSearch(unittest.TestCase):
+    def test_is_url_distinguishes_queries_from_links(self):
+        urls = [
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            "http://youtu.be/dQw4w9WgXcQ",
+            "youtu.be/dQw4w9WgXcQ",
+            "youtube.com/playlist?list=PL123",
+            "www.soundcloud.com/artist/track",
+            "music.youtube.com/watch?v=abc123",
+            "example.com/audio/song.mp3",
+        ]
+        queries = [
+            "",
+            "drake headlines",
+            "Mr.Brightside",
+            "B.Y.O.B.",
+            "AC/DC",
+            "rick astley never gonna give you up",
+            "check https://example.com later",
+        ]
+        for u in urls:
+            with self.subTest(url=u):
+                self.assertTrue(is_url(u))
+        for q in queries:
+            with self.subTest(query=q):
+                self.assertFalse(is_url(q))
+
+    def test_text_search_picks_official_upload_for_drake_headlines(self):
+        entries = [
+            {
+                "id": "slowed1",
+                "title": "Drake - Headlines (Slowed + Reverb)",
+                "channel": "Mood Edits",
+                "duration": 265,
+            },
+            {
+                "id": "react1",
+                "title": "First Time Hearing Drake - Headlines Reaction",
+                "channel": "ReactGuy",
+                "duration": 540,
+            },
+            {
+                "id": "short1",
+                "title": "Drake Headlines #shorts",
+                "channel": "RapClips",
+                "duration": 18,
+            },
+            {
+                "id": "live1",
+                "title": "Drake Headlines 24/7 Live Radio",
+                "channel": "HipHopRadio",
+                "duration": None,
+                "is_live": True,
+            },
+            {
+                "id": "official1",
+                "title": "Drake - Headlines (Official Video)",
+                "channel": "DrakeVEVO",
+                "duration": 245,
+            },
+        ]
+        best = pick_best_text_search_match(entries, "drake headlines")
+        self.assertIsNotNone(best)
+        self.assertEqual(best["id"], "official1")
+
+    def test_text_search_matches_artist_from_topic_channel(self):
+        entries = [
+            {
+                "id": "cover1",
+                "title": "Drake Headlines Guitar Cover",
+                "channel": "Guitarist",
+                "duration": 230,
+            },
+            {
+                "id": "topic1",
+                "title": "Headlines",
+                "channel": "Drake - Topic",
+                "duration": 236,
+            },
+        ]
+        best = pick_best_text_search_match(entries, "drake headlines")
+        self.assertIsNotNone(best)
+        self.assertEqual(best["id"], "topic1")
+
+    def test_text_search_respects_explicit_variant_request(self):
+        standard = {
+            "id": "std1",
+            "title": "Drake - Headlines (Official Audio)",
+            "channel": "Drake - Topic",
+            "duration": 236,
+        }
+        instrumental = {
+            "id": "inst1",
+            "title": "Drake - Headlines (Instrumental)",
+            "channel": "BeatsChannel",
+            "duration": 236,
+        }
+        slowed = {
+            "id": "slow1",
+            "title": "Drake - Headlines (Slowed)",
+            "channel": "SlowedEdits",
+            "duration": 265,
+        }
+        self.assertEqual(
+            pick_best_text_search_match([standard, instrumental], "drake headlines instrumental")["id"],
+            "inst1",
+        )
+        self.assertEqual(
+            pick_best_text_search_match([standard, slowed], "drake headlines slowed")["id"],
+            "slow1",
+        )
+
+    def test_text_search_penalizes_long_mix_unless_requested(self):
+        normal_song = {
+            "id": "song1",
+            "title": "Drake - Headlines",
+            "channel": "Drake - Topic",
+            "duration": 236,
+        }
+        hour_mix = {
+            "id": "mix1",
+            "title": "Drake - Headlines 1 Hour Mix",
+            "channel": "MixChannel",
+            "duration": 3600,
+        }
+        self.assertGreater(
+            score_text_search_candidate(normal_song, "drake headlines"),
+            score_text_search_candidate(hour_mix, "drake headlines"),
+        )
+        self.assertGreater(
+            score_text_search_candidate(hour_mix, "drake headlines 1 hour mix"),
+            score_text_search_candidate(normal_song, "drake headlines 1 hour mix"),
+        )
 
 
 if __name__ == "__main__":
