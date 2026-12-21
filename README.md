@@ -5,9 +5,10 @@ A free, open-source Discord bot that does two things:
 - **Free game alerts** — keeps your server posted on the latest **free games**
   from the Epic Games Store. Every time a new one drops, it posts a polished
   update — game image, title, claim window, and a link straight to the store page.
-- **Music streaming** — plays music from **YouTube links** (videos or playlists)
-  or **Spotify links** (tracks, albums, playlists, `spotify.link` short links,
-  and `spotify:` URIs, matched accurately on YouTube) in a voice channel.
+- **Music streaming** — plays music from **song searches** (e.g.
+  `/play drake headlines`), **YouTube links** (videos or playlists), or
+  **Spotify links** (tracks, albums, playlists, `spotify.link` short links, and
+  `spotify:` URIs, matched accurately on YouTube) in a voice channel.
 
 - 100% free to use and build
 - No API keys, no paid services — Epic's public store API, YouTube via yt-dlp,
@@ -25,9 +26,9 @@ A free, open-source Discord bot that does two things:
 
 ### Music
 
-- **`/play <link>`** — queue and play a YouTube video/playlist or a Spotify track, album, or playlist
+- **`/play <query>`** — search by song name (e.g. `/play drake headlines`), or queue and play a YouTube video/playlist or a Spotify track, album, or playlist
 - **Queue playback** — tracks play in order, with a "Now playing" embed (art, requester, duration)
-- **Playback controls** — `/pause`, `/resume`, `/skip`, `/stop`, `/queue`
+- **Playback controls** — `/pause`, `/resume`, `/skip` (anyone can skip at any time, even while loading), `/stop`, `/queue`
 - **Spotify → YouTube matching** — Spotify doesn't allow bots to stream its own DRM-protected
   audio, so the bot reads track/album/playlist metadata (title, artists, duration, artwork) from
   Spotify's public endpoints and scores the top YouTube search results to play the matching
@@ -136,14 +137,18 @@ specific channel, in Discord run:
 
 | Command                  | What it does                                              |
 | ------------------------ | --------------------------------------------------------- |
-| `/play <url>`            | Queue and play a YouTube video/playlist or Spotify track/album/playlist |
+| `/play <query>`          | Play a song by name (e.g. `drake headlines`), YouTube video/playlist, or Spotify link |
 | `/queue`                 | Show the current track and what's up next                 |
 | `/pause` / `/resume`     | Pause / resume playback                                   |
-| `/skip`                  | Skip the current track                                    |
+| `/skip`                  | Skip the current track (anyone can skip anytime, even while loading) |
 | `/stop`                  | Stop, clear the queue, leave the voice channel            |
 
 ### How it works
 
+- **Plain-text song searches** — inputs like `/play drake headlines` search
+  YouTube (`ytsearch5:`) and score the top results by title/artist coverage,
+  duration sanity checks, official audio/channel signals, and variant filtering
+  (avoiding slowed/reverb, covers, Shorts, and livestreams unless requested).
 - **YouTube links** — yt-dlp downloads the audio to a temporary local file
   (Google's CDN rejects direct stream URLs fetched by other tools with a 403),
   ffmpeg decodes it, and discord.py streams it to the voice channel. The file

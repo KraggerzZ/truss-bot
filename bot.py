@@ -37,6 +37,8 @@ from spotify import (
     build_youtube_search_queries,
     fetch_spotify_metadata,
     is_spotify_input,
+    is_url,
+    pick_best_text_search_match,
     pick_best_youtube_match,
 )
 
@@ -327,26 +329,49 @@ async def _match_spotify_track_on_youtube(meta: SpotifyTrackMeta):
     raise MusicError(f"Couldn't find a matching YouTube video for '{meta.display_title}'.")
 
 
-async def resolve_track(url, requester):
-    """Turn a pasted link into a list of Track objects.
+async def _search_youtube_text(query: str):
+    """Search YouTube for a plain-text song query and pick the best match."""
+    try:
+        res = await _yt_extract(f"ytsearch5:{query}", YDL_FLAT_OPTS)
+    except Exception as exc:
+        raise MusicError(f"Couldn't search YouTube for '{query}': {exc}") from exc
+    entries = [e for e in (res.get("entries") or []) if e]
+    best = pick_best_text_search_match(entries, query)
+    if not best:
+        raise MusicError(f"Couldn't find any YouTube results for '{query}'.")
+    vid = best.get("id")
+    yt_url = best.get("url") or (f"https://www.youtube.com/watch?v={vid}" if vid else None)
+    if not yt_url:
+        raise MusicError(f"Couldn't find any YouTube results for '{query}'.")
+    thumbs = best.get("thumbnails") or []
+    thumbnail = (
+        best.get("thumbnail")
+        or (thumbs[-1].get("url") if thumbs and isinstance(thumbs[-1], dict) else None)
+        or (f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg" if vid else None)
+    )
+    return yt_url, best.get("title") or query, best.get("duration"), thumbnail
+
+
+async def resolve_track(query, requester):
+    """Turn a pasted link or plain-text song query into a list of Track objects.
 
     - Spotify track/album/playlist -> metadata via public Spotify endpoints,
       matched to the best corresponding YouTube upload (lazy for collections).
+    - Plain-text query (e.g. "drake headlines") -> top YouTube search results,
+      scored to pick the best song upload.
     - YouTube playlist -> every video in it (capped at MAX_PLAYLIST_ITEMS).
     - Any other link yt-dlp understands (YouTube video, etc.) -> single track.
 
     Returns (tracks, note) where note is an optional extra remark.
     """
-    url = url.strip()
-    if not url:
-        raise MusicError(
-            "Give me a link (YouTube video/playlist or Spotify track/album/playlist)."
-        )
+    query = query.strip()
+    if not query:
+        raise MusicError("Give me a song name or a YouTube/Spotify link.")
 
-    if is_spotify_input(url):
+    if is_spotify_input(query):
         try:
             kind, metas, collection_name, truncated = await fetch_spotify_metadata(
-                url, USER_AGENT, max_items=MAX_PLAYLIST_ITEMS
+                query, USER_AGENT, max_items=MAX_PLAYLIST_ITEMS
             )
         except SpotifyError as exc:
             raise MusicError(str(exc)) from exc
@@ -382,6 +407,19 @@ async def resolve_track(url, requester):
             note += f" (truncated to the first {MAX_PLAYLIST_ITEMS} tracks)"
         return tracks, note or None
 
+    if not is_url(query):
+        yt_url, title, duration, thumbnail = await _search_youtube_text(query)
+        track = Track(
+            url=yt_url,
+            title=title,
+            source="YouTube Search",
+            duration=duration,
+            requester=requester,
+            thumbnail=thumbnail,
+        )
+        return [track], None
+
+    url = query
     if not url.startswith(("http://", "https://")):
         url = "https://" + url
 
@@ -477,6 +515,8 @@ class GuildMusic:
         self.channel = None          # text channel for "now playing" messages
         self.lock = asyncio.Lock()   # guards queue mutations
         self.loading: bool = False   # true while matching/downloading the next track
+        self.loading_track: Track | None = None
+        self.skip_loading: bool = False
 
 
 def build_now_playing_embed(track):
@@ -494,7 +534,7 @@ def build_now_playing_embed(track):
         color=COLOR_MUSIC,
         description=description,
     )
-    label = "Spotify link \u2192 YouTube match" if track.source == "Spotify" else "YouTube"
+    label = "Spotify link \u2192 YouTube match" if track.source == "Spotify" else track.source
     embed.add_field(name="\U0001f3b5 Requested by", value=track.requester or "Unknown", inline=True)
     embed.add_field(name="\u23f1\ufe0f Duration", value=_fmt_duration(track.duration), inline=True)
     embed.add_field(name="\U0001f50e Source", value=label, inline=True)
@@ -726,6 +766,8 @@ class EpicBot(discord.Client):
                     if not gm.queue:
                         break
                     track = gm.queue.popleft()
+                    gm.loading_track = track
+                    gm.skip_loading = False
 
                 if not track.url and track.spotify_meta is not None:
                     try:
@@ -736,6 +778,9 @@ class EpicBot(discord.Client):
                     except MusicError as exc:
                         log.warning("Skipping %s: %s", track.title, exc)
                         await self._post(gm, content=f"\u26a0\ufe0f {exc}")
+                        async with gm.lock:
+                            gm.loading_track = None
+                            gm.skip_loading = False
                         continue
                     except Exception as exc:
                         log.error("Failed to match %s: %s", track.title, exc)
@@ -743,6 +788,15 @@ class EpicBot(discord.Client):
                             gm,
                             content=f"\u26a0\ufe0f Couldn't find **{track.title}** on YouTube \u2014 skipping.",
                         )
+                        async with gm.lock:
+                            gm.loading_track = None
+                            gm.skip_loading = False
+                        continue
+
+                async with gm.lock:
+                    if gm.skip_loading:
+                        gm.skip_loading = False
+                        gm.loading_track = None
                         continue
 
                 try:
@@ -750,22 +804,35 @@ class EpicBot(discord.Client):
                 except MusicError as exc:
                     log.warning("Skipping %s: %s", track.title, exc)
                     await self._post(gm, content=f"\u26a0\ufe0f {exc}")
+                    async with gm.lock:
+                        gm.loading_track = None
+                        gm.skip_loading = False
                     continue
                 except Exception as exc:
                     log.error("Failed to download %s: %s", track.title, exc)
                     await self._post(
                         gm, content="\u26a0\ufe0f Something went wrong loading that track \u2014 skipping."
                     )
+                    async with gm.lock:
+                        gm.loading_track = None
+                        gm.skip_loading = False
                     continue
 
                 async with gm.lock:
+                    if gm.skip_loading:
+                        self._delete_track_file(track)
+                        gm.skip_loading = False
+                        gm.loading_track = None
+                        continue
                     vc = gm.guild.voice_client
                     if vc is None or not vc.is_connected():
                         self._delete_track_file(track)
                         gm.queue.clear()
                         gm.current = None
+                        gm.loading_track = None
                         return
                     gm.current = track
+                    gm.loading_track = None
                     audio = discord.FFmpegPCMAudio(track.filepath, executable=FFMPEG_PATH or "ffmpeg")
                     try:
                         vc.play(audio, after=self._after_cb(gm))
@@ -793,14 +860,20 @@ class EpicBot(discord.Client):
         finally:
             async with gm.lock:
                 gm.loading = False
+                gm.loading_track = None
+                gm.skip_loading = False
 
     async def _stop_music(self, gm):
         """Stop playback, clear the queue, and leave the voice channel."""
-        if gm.current:
-            self._delete_track_file(gm.current)
-        gm.queue.clear()
-        gm.current = None
-        vc = gm.guild.voice_client
+        async with gm.lock:
+            if gm.current:
+                self._delete_track_file(gm.current)
+            gm.queue.clear()
+            gm.current = None
+            gm.loading_track = None
+            if gm.loading:
+                gm.skip_loading = True
+            vc = gm.guild.voice_client
         if vc is None:
             return
         if vc.is_playing() or vc.is_paused():
@@ -899,9 +972,9 @@ async def cmd_set_channel(interaction, channel: discord.TextChannel):
 # ---------------------------------------------------------------------------
 # Music slash commands
 # ---------------------------------------------------------------------------
-@bot.tree.command(name="play", description="Play music from a YouTube or Spotify link in your voice channel.")
-@app_commands.describe(url="A YouTube video/playlist link, or a Spotify track/album/playlist link")
-async def cmd_play(interaction, url: str):
+@bot.tree.command(name="play", description="Play music by song name, YouTube link/playlist, or Spotify link.")
+@app_commands.describe(query="A song name (e.g. drake headlines), YouTube link/playlist, or Spotify link")
+async def cmd_play(interaction, query: str):
     try:
         if interaction.guild is None:
             raise MusicError("Music commands only work inside a server.")
@@ -909,7 +982,7 @@ async def cmd_play(interaction, url: str):
         gm = bot._guild_music(guild)
         await interaction.response.defer()
         await bot._ensure_voice(interaction)
-        tracks, note = await resolve_track(url, interaction.user.display_name)
+        tracks, note = await resolve_track(query, interaction.user.display_name)
         async with gm.lock:
             gm.channel = interaction.channel
             gm.queue.extend(tracks)
@@ -977,17 +1050,32 @@ async def cmd_resume(interaction):
     await interaction.response.send_message("\u25b6\ufe0f Resumed.")
 
 
-@bot.tree.command(name="skip", description="Skip the current track.")
+@bot.tree.command(name="skip", description="Skip the current track (anyone can skip at any time).")
 async def cmd_skip(interaction):
     guild = interaction.guild
-    vc = guild.voice_client if guild else None
-    if vc is None or not (vc.is_playing() or vc.is_paused()):
-        await interaction.response.send_message("Nothing is playing right now.", ephemeral=True)
+    if guild is None:
+        await interaction.response.send_message(
+            "Music commands only work inside a server.", ephemeral=True
+        )
         return
     gm = bot._guild_music(guild)
-    skipped = gm.current.title if gm.current else "the current track"
-    vc.stop()  # the after-callback plays the next track or leaves
-    await interaction.response.send_message(f"\u23ed\ufe0f Skipped **{skipped}**.")
+    skipped = None
+    async with gm.lock:
+        vc = guild.voice_client
+        if vc is not None and (vc.is_playing() or vc.is_paused()):
+            skipped = gm.current.title if gm.current else "the current track"
+            vc.stop()  # the after-callback plays the next track or leaves
+        elif gm.loading and gm.loading_track is not None:
+            skipped = gm.loading_track.title
+            gm.skip_loading = True
+        elif gm.queue:
+            skipped = gm.queue.popleft().title
+    if skipped is None:
+        await interaction.response.send_message("Nothing is playing right now.", ephemeral=True)
+        return
+    await interaction.response.send_message(
+        f"\u23ed\ufe0f **{interaction.user.display_name}** skipped **{skipped}**."
+    )
 
 
 @bot.tree.command(name="stop", description="Stop playback, clear the queue, and leave the voice channel.")
@@ -1032,7 +1120,7 @@ async def cmd_queue(interaction):
         if len(gm.queue) > 10:
             lines.append(f"\u2026 and {len(gm.queue) - 10} more.")
     elif not gm.current:
-        lines.append("Queue is empty \u2014 use `/play <link>` to add something.")
+        lines.append("Queue is empty \u2014 use `/play <song or link>` to add something.")
     embed = discord.Embed(
         title="\U0001f3b6 Queue",
         color=COLOR_MUSIC,
@@ -1054,9 +1142,9 @@ async def cmd_help(interaction):
             "\u2022 **/next** \u2014 show the upcoming free game(s)\n"
             "\u2022 **/set_channel** \u2014 set where I post announcements (admin)\n\n"
             "**Music**\n"
-            "\u2022 **/play** \u2014 stream a YouTube video/playlist or a Spotify track/album/playlist\n"
+            "\u2022 **/play** \u2014 search by song name (e.g. `/play drake headlines`), or paste a YouTube/Spotify link\n"
             "\u2022 **/queue** \u2014 what's playing and what's up next\n"
-            "\u2022 **/pause**, **/resume**, **/skip**, **/stop** \u2014 playback controls\n\n"
+            "\u2022 **/pause**, **/resume**, **/skip**, **/stop** \u2014 playback controls (anyone can `/skip` anytime)\n\n"
             "Spotify links play the YouTube match (Spotify doesn't allow bots to stream "
             "their own audio). Music needs this bot process running with ffmpeg installed."
         ),
