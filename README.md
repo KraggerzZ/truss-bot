@@ -175,20 +175,24 @@ new game with plenty of time to claim it.
 
 #### Run it as a service (survives reboots)
 
-On this machine the bot runs as a systemd **user** service, so it starts
-automatically at boot and restarts itself if it crashes:
+The bot's always-on home is the **VM**: `deploy/setup-vm.sh` installs a
+system-level systemd unit there, so it starts at boot and restarts on failure:
 
 ```bash
-systemctl --user status truss-bot    # check it
-systemctl --user restart truss-bot   # restart after code changes
-journalctl --user -u truss-bot -f    # follow logs (also appended to bot.log)
+# on the VM (ssh in):
+sudo systemctl status truss-bot     # check it
+sudo systemctl restart truss-bot    # restart after code changes
+journalctl -u truss-bot -f          # follow logs
 ```
 
-The unit lives at `~/.config/systemd/user/truss-bot.service`. To set this up
-on another machine: create that file with `WorkingDirectory`/`ExecStart`
-pointing at this folder (quote the path if it contains spaces), then
-`systemctl --user daemon-reload && systemctl --user enable --now truss-bot`
-and make sure user lingering is on (`loginctl enable-linger $USER`).
+The VM keeps its own checkout and `.env`, so after merging to `main` on
+GitHub, update it with `git pull` followed by the restart above.
+
+This rig also has a systemd **user** unit (`~/.config/systemd/user/truss-bot.service`)
+for local runs; it is left **disabled** on purpose — two instances sharing the
+token would double-post announcements. To run it here anyway:
+`systemctl --user enable --now truss-bot`, plus `loginctl enable-linger $USER`
+if you want it at boot without a login session.
 
 ### 6. Set your bot's token
 
