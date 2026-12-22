@@ -9,10 +9,13 @@ relevance to the query, and uploader trust.
 "Safety" here means:
 - The link is always a magnet built from a validated 40-char info hash
   (never a scraped download page, never a random .exe).
-- Only The Pirate Bay results, only the Games category tree.
+- The Pirate Bay results only (Games category tree), and as a fallback
+  when apibay is unreachable the canonical FitGirl/DODI repack sites
+  (magnets taken from the post pages themselves).
 - A seeder floor so users don't get dead links.
 - Relevance scoring so near-miss titles ("Cyberpunk shopkeeper sim")
-  don't outrank the real game, with a bonus for well-known repack groups.
+  don't outrank the real game, with a bonus for well-known repack groups
+  and for the canonical repack sites.
 - Results are capped, and a second result is only offered as a mirror
   when it is genuinely relevant.
 
@@ -22,6 +25,7 @@ Discord session.
 """
 
 import asyncio
+import html
 import logging
 import re
 import time
@@ -69,6 +73,17 @@ MIRROR_MIN_RELEVANCE = 0.5
 # Uploader statuses on TPB that mean "this account has a history".
 TRUSTED_STATUSES = {"vip", "trusted", "helper"}
 
+# Fallback sources for when apibay's Cloudflare blocks the server's IP
+# (GCP datacenter ranges get 403s): the canonical FitGirl and DODI repack
+# sites. They expose a keyless WordPress REST search, and each post page
+# carries its own magnet link, so safety filtering still applies.
+REPACK_SITES = (
+    ("FitGirl", "https://fitgirl-repacks.site"),
+    ("DODI", "https://dodi-repacks.site"),
+)
+# Repack sites are trusted by definition (no seeders to measure).
+REPACK_TRUST = {name for name, _ in REPACK_SITES}
+
 # Well-known repack/release groups. Matching these (as whole tokens in the
 # torrent name) is a mild trust signal, not a requirement.
 KNOWN_GROUP_TOKENS = {
@@ -102,8 +117,8 @@ class TorrentError(Exception):
 class TorrentHit:
     name: str
     size: int            # bytes
-    seeders: int
-    leechers: int
+    seeders: int | None  # None for repack-site hits (no seeders to measure)
+    leechers: int | None
     info_hash: str       # 40-char hex, uppercase, validated
     magnet: str
     status: str          # TPB uploader status, lowercased ("" when unknown)
@@ -111,6 +126,8 @@ class TorrentHit:
     added: int           # unix timestamp
     relevance: float = 0.0   # query-token coverage (0-1+), set when ranked
     score: float = 0.0       # full ranking score, set when ranked
+    site: str = ""           # "" (apibay/TPB) or a REPACK_SITES name
+    url: str = ""            # canonical page for repack-site hits
 
 
 def build_magnet(info_hash: str, name: str) -> str:
@@ -206,11 +223,14 @@ def _score_hit(hit: TorrentHit, query: str) -> tuple[float, float]:
         score += 0.1
     if n_set & KNOWN_GROUP_TOKENS:
         score += 0.1
+    if hit.site in REPACK_TRUST:
+        score += 0.15   # canonical repack site: trusted by definition
     if (_UPDATE_TOKENS & n_set) and not (_UPDATE_TOKENS & q_set):
         score -= 0.3
     # Tiny health tiebreaker: more seeders is marginally better, capped so
     # it can never outrank a relevance difference.
-    score += min(hit.seeders, 500) / 5000.0
+    if hit.seeders:
+        score += min(hit.seeders, 500) / 5000.0
     return score, relevance
 
 
@@ -234,21 +254,29 @@ def rank_results(query: str, entries: list, min_seeders: int = MIN_SEEDERS,
             continue
         if hit.category not in GAME_CATEGORIES:
             continue
-        if hit.seeders < min_seeders:
+        if hit.seeders is not None and hit.seeders < min_seeders:
             continue
         hits.append(hit)
 
-    # Dedupe by info hash, keeping the copy with the most seeders.
-    by_hash: dict[str, TorrentHit] = {}
-    for hit in hits:
-        prev = by_hash.get(hit.info_hash)
-        if prev is None or hit.seeders > prev.seeders:
-            by_hash[hit.info_hash] = hit
-    hits = list(by_hash.values())
-
     for hit in hits:
         hit.score, hit.relevance = _score_hit(hit, query)
-    hits.sort(key=lambda h: (-h.score, -h.seeders, h.name.lower()))
+    return _final_select(hits, max_results)
+
+
+def _final_select(hits: list[TorrentHit],
+                  max_results: int = MAX_RESULTS) -> list[TorrentHit]:
+    """Dedupe by info hash (keeping the healthiest copy), rank, and apply
+    the mirror relevance floor and the result cap. Shared by the apibay
+    and repack-site paths so both obey the same safety rules."""
+    by_hash: dict[str, TorrentHit] = {}
+    for hit in hits:
+        if not hit.info_hash:
+            continue
+        prev = by_hash.get(hit.info_hash)
+        if prev is None or (hit.seeders or 0) > (prev.seeders or 0):
+            by_hash[hit.info_hash] = hit
+    hits = list(by_hash.values())
+    hits.sort(key=lambda h: (-h.score, -(h.seeders or 0), h.name.lower()))
 
     if not hits:
         return []
@@ -296,6 +324,122 @@ async def _apibay_get(query: str, cat: int | None = None) -> list:
 
 
 # ---------------------------------------------------------------------------
+# Repack-site fallback (FitGirl / DODI via their WordPress REST search)
+# ---------------------------------------------------------------------------
+# Post pages carry their own magnet link; sizes appear as "Repack Size:
+# 4.1 GB" / "Game Size: 12 MB" style text.
+_MAGNET_RE = re.compile(r"magnet:\?xt=urn:btih:([0-9a-fA-F]{40})")
+_SIZE_RE = re.compile(r"size[^0-9]{0,20}([0-9][0-9.,]*)\s*(GB|MB|GiB)", re.I)
+# DODI prefixes post titles with a post number ("2183- Hollow Knight ...").
+_DODI_PREFIX_RE = re.compile(r"^\d+\s+-\s+")
+
+
+def _extract_magnet_hash(page_html: str) -> str | None:
+    """First valid, non-zero 40-char info hash on a repack post page."""
+    m = _MAGNET_RE.search(page_html or "")
+    if not m:
+        return None
+    info_hash = m.group(1).upper()
+    return None if info_hash == _ZERO_HASH else info_hash
+
+
+def _extract_size_bytes(page_html: str) -> int | None:
+    """First 'size ... N GB/MB' mention on a repack post page, in bytes."""
+    m = _SIZE_RE.search(page_html or "")
+    if not m:
+        return None
+    try:
+        value = float(m.group(1).replace(",", ""))
+    except ValueError:
+        return None
+    return int(value * (10 ** 9 if m.group(2).upper().startswith("G") else 10 ** 6))
+
+
+async def _repack_search(base: str, query: str) -> list:
+    """WordPress REST search on a repack site. Raises TorrentError."""
+    timeout = aiohttp.ClientTimeout(total=12)
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        async with session.get(f"{base}/wp-json/wp/v2/search",
+                               params={"search": query, "per_page": "5"},
+                               headers={"User-Agent": _UAS[1]}) as resp:
+            if resp.status >= 400:
+                raise TorrentError(f"repack search HTTP {resp.status}")
+            data = await resp.json(content_type=None)
+    if not isinstance(data, list):
+        raise TorrentError("unexpected repack payload")
+    return data
+
+
+async def _repack_get(url: str) -> str:
+    """Fetch one repack post page. Raises TorrentError."""
+    timeout = aiohttp.ClientTimeout(total=15)
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        async with session.get(url, headers={"User-Agent": _UAS[1]}) as resp:
+            if resp.status >= 400:
+                raise TorrentError(f"repack post HTTP {resp.status}")
+            return await resp.text()
+
+
+async def _repack_hits(query: str) -> tuple[list[TorrentHit], bool]:
+    """Search the repack sites for `query`.
+
+    Returns (ranked hits, whether any site was reachable). Repack sites
+    have no seeders, so hits carry seeders=None and earn the repack trust
+    bonus instead; the same relevance ranking, mirror floor, and result
+    cap apply as on the apibay path.
+    """
+    candidates: list[TorrentHit] = []
+    any_ok = False
+    for site, base in REPACK_SITES:
+        try:
+            results = await _repack_search(base, query)
+        except (TorrentError, aiohttp.ClientError, TimeoutError,
+                ValueError) as exc:
+            log.warning("repack search failed for %r on %s: %s",
+                        query, site, exc)
+            continue
+        any_ok = True
+        for item in results[:5]:
+            title = html.unescape(str(item.get("title") or "")).strip()
+            url = str(item.get("url") or "").strip()
+            title = _DODI_PREFIX_RE.sub("", title)
+            if not title or not url:
+                continue
+            candidates.append(TorrentHit(
+                name=title, size=0, seeders=None, leechers=None,
+                info_hash="", magnet="", status="", category=0, added=0,
+                site=site, url=url,
+            ))
+    if not candidates:
+        return [], any_ok
+
+    # Rank by relevance first (cheap), then fetch posts for the best few
+    # so we only pull pages we might actually show.
+    for hit in candidates:
+        hit.score, hit.relevance = _score_hit(hit, query)
+    candidates.sort(key=lambda h: (-h.score, h.name.lower()))
+
+    hits: list[TorrentHit] = []
+    for hit in candidates[:4]:
+        try:
+            page = await _repack_get(hit.url)
+        except (TorrentError, aiohttp.ClientError, TimeoutError,
+                ValueError) as exc:
+            log.warning("repack post fetch failed for %s: %s", hit.url, exc)
+            continue
+        info_hash = _extract_magnet_hash(page)
+        if not info_hash:
+            continue
+        hit.info_hash = info_hash
+        hit.magnet = build_magnet(info_hash, hit.name)
+        hit.size = _extract_size_bytes(page) or 0
+        hits.append(hit)
+        if len(hits) >= MAX_RESULTS:
+            break
+    return _final_select(hits), any_ok
+
+
+# ---------------------------------------------------------------------------
 # High-level search (cached)
 # ---------------------------------------------------------------------------
 # normalized query -> (expires_at, ranked hits)
@@ -307,13 +451,16 @@ def _cache_key(query: str) -> str:
 
 
 async def fetch_torrents(query: str, now: float | None = None) -> list[TorrentHit]:
-    """Search The Pirate Bay for `query`; return up to MAX_RESULTS safe hits.
+    """Search for `query`; return up to MAX_RESULTS safe hits.
 
-    Results for an identical query are cached for _CACHE_TTL seconds. Some
-    game torrents are miscategorized, so when the Games-category search
-    comes up empty the query is retried unfiltered (the seeder floor and
-    relevance ranking still apply). Raises TorrentError when nothing safe
-    is found or the API is unreachable.
+    Source chain: The Pirate Bay (apibay) first — Games category, then an
+    unfiltered retry for miscategorized torrents — and, when apibay comes
+    up empty or is unreachable (its Cloudflare blocks some datacenter IPs),
+    the canonical FitGirl/DODI repack sites. The same safety rules apply
+    on every path: validated hashes, relevance ranking, mirror floor,
+    result cap. Results for an identical query are cached for _CACHE_TTL
+    seconds. Raises TorrentError when nothing safe is found everywhere or
+    every source is unreachable.
     """
     query = (query or "").strip()
     if not query:
@@ -325,15 +472,25 @@ async def fetch_torrents(query: str, now: float | None = None) -> list[TorrentHi
     current = time.time() if now is None else now
     key = _cache_key(query)
     cached = _cache.get(key)
+    apibay_ok = True
+    repack_ok = True
     if cached is not None and cached[0] > current:
         hits = cached[1]
     else:
-        entries = await _apibay_get(query, cat=400)
-        hits = rank_results(query, entries)
-        if not hits:
-            # Miscategorization fallback: retry without the category filter.
-            entries = await _apibay_get(query)
+        hits: list[TorrentHit] = []
+        try:
+            entries = await _apibay_get(query, cat=400)
             hits = rank_results(query, entries)
+            if not hits:
+                # Miscategorization fallback: retry without the category
+                # filter.
+                entries = await _apibay_get(query)
+                hits = rank_results(query, entries)
+        except TorrentError:
+            apibay_ok = False
+            hits = []
+        if not hits:
+            hits, repack_ok = await _repack_hits(query)
         # Prune expired entries, then cache (including empty results, so a
         # repeated doomed query doesn't re-hit the API).
         for stale in [k for k, (exp, _) in _cache.items() if exp <= current]:
@@ -341,10 +498,13 @@ async def fetch_torrents(query: str, now: float | None = None) -> list[TorrentHi
         _cache[key] = (current + _CACHE_TTL, hits)
 
     if not hits:
+        if not apibay_ok and not repack_ok:
+            raise TorrentError(
+                "Couldn't reach any torrent source right now (The Pirate "
+                "Bay, FitGirl, DODI) — try again in a bit.")
         raise TorrentError(
-            f"No safe matches for **{query}** on The Pirate Bay. Try the "
-            "game's full title, or name a well-known repack group "
-            "(e.g. `/torrent elden ring fitgirl`).")
+            f"No safe matches for **{query}** on The Pirate Bay or the "
+            "repack sites. Try the game's full title.")
     return hits
 
 
@@ -358,13 +518,19 @@ def build_result_embed(hit: TorrentHit) -> discord.Embed:
     """One result: torrent name, health/trust facts, and the magnet link."""
     embed = discord.Embed(title=hit.name[:250], color=COLOR_TORRENT,
                           description=f"```\n{hit.magnet}\n```")
-    trust = (f" · {hit.status} uploader"
-             if hit.status in TRUSTED_STATUSES else "")
-    embed.add_field(name="Size", value=format_size(hit.size), inline=True)
-    embed.add_field(name="Seeders / leechers",
-                    value=f"\u2b06 {hit.seeders} / \u2b07 {hit.leechers}",
-                    inline=True)
-    embed.add_field(name="Source", value=f"The Pirate Bay{trust}", inline=True)
+    size = format_size(hit.size) if hit.size else "\u2014"
+    if hit.seeders is None:
+        # Repack-site hit: no seeders to measure; the site is the trust.
+        health = "n/a (repack site)"
+        source = f"[{hit.site}]({hit.url})" if hit.url else hit.site
+    else:
+        trust = (f" · {hit.status} uploader"
+                 if hit.status in TRUSTED_STATUSES else "")
+        health = f"\u2b06 {hit.seeders} / \u2b07 {hit.leechers}"
+        source = f"The Pirate Bay{trust}"
+    embed.add_field(name="Size", value=size, inline=True)
+    embed.add_field(name="Health", value=health, inline=True)
+    embed.add_field(name="Source", value=source, inline=True)
     embed.set_footer(
         text="Magnet link — paste it into qBittorrent, Transmission, etc. "
              "It's peer-to-peer: only run files from uploaders you trust.")

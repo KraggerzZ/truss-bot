@@ -85,11 +85,14 @@ A free, open-source Discord bot for gaming and movie-night servers:
 
 - **`/torrent <game>`** — searches The Pirate Bay through the public, keyless
   [apibay.org](https://apibay.org) JSON API and replies **ephemerally**: only
-  you see the results.
+  you see the results. When apibay is unreachable (its Cloudflare blocks some
+  datacenter IPs), it falls back to the canonical **FitGirl** and **DODI**
+  repack sites, whose own post pages supply the magnet links.
 - **Safe by construction** — every result is a magnet link built from a
   validated 40-character info hash (never a scraped download page or a random
   `.exe`). Only the Games category tree is searched, only torrents with at
-  least 5 seeders are offered, and duplicates (same info hash) are collapsed.
+  least 5 seeders are offered (repack-site hits carry the repacker's name as
+  their trust signal), and duplicates (same info hash) are collapsed.
 - **Ranked, not dumped** — exact phrase matches outrank partial ones, known
   repack groups (FitGirl, DODI, GGOy, CODEX, …) get a trust bonus, and
   update-only torrents are demoted unless you ask for an update. You get the

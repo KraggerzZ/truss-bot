@@ -1771,7 +1771,7 @@ async def cmd_set_channel(interaction, channel: discord.TextChannel):
 # ---------------------------------------------------------------------------
 @bot.tree.command(
     name="torrent",
-    description="Find safe magnet links to download a game (The Pirate Bay).",
+    description="Find safe magnet links to download a game (TPB + repack sites).",
 )
 @app_commands.describe(query="The game to search for (e.g. hollow knight)")
 async def cmd_torrent(interaction, query: str):
@@ -2010,8 +2010,9 @@ async def cmd_help(interaction):
             "night** button. Co-op/party/surprise need a free RAWG key (RAWG_API_KEY "
             "in .env); browser mode works without one.\n\n"
             "**Game torrents**\n"
-            "• **/torrent** — search The Pirate Bay for a game and get up to two "
-            "safe magnet links (only you see the results)\n\n"
+            "• **/torrent** — search The Pirate Bay and the FitGirl/DODI repack "
+            "sites for a game; get up to two safe magnet links (only you see "
+            "the results)\n\n"
             "Spotify links play the YouTube match (Spotify doesn't allow bots to stream "
             "their own audio). Music needs this bot process running with ffmpeg installed."
         ),

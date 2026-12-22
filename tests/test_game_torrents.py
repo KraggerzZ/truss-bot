@@ -12,6 +12,7 @@ import unittest
 import game_torrents
 from game_torrents import (
     TorrentError,
+    TorrentHit,
     build_magnet,
     build_result_embed,
     fetch_torrents,
@@ -186,12 +187,24 @@ class TestFetchTorrents(unittest.TestCase):
             self.calls.append((query, cat))
             return self.responses.get(cat, [])
 
+        async def fake_repack_search(base, query):
+            return []
+
+        async def fake_repack_get(url):
+            return ""
+
         self._orig = game_torrents._apibay_get
+        self._orig_rs = game_torrents._repack_search
+        self._orig_rg = game_torrents._repack_get
         game_torrents._apibay_get = fake_get
+        game_torrents._repack_search = fake_repack_search
+        game_torrents._repack_get = fake_repack_get
         game_torrents._cache.clear()
 
     def tearDown(self):
         game_torrents._apibay_get = self._orig
+        game_torrents._repack_search = self._orig_rs
+        game_torrents._repack_get = self._orig_rg
         game_torrents._cache.clear()
 
     def test_empty_query_rejected(self):
@@ -249,7 +262,7 @@ class TestBuildResultEmbed(unittest.TestCase):
         self.assertIn("magnet:?xt=urn:btih:" + HASH_A, embed.description)
         fields = {f.name: f.value for f in embed.fields}
         self.assertEqual(fields["Size"], "1.6 GB")
-        self.assertEqual(fields["Seeders / leechers"], "\u2b06 88 / \u2b07 9")
+        self.assertEqual(fields["Health"], "\u2b06 88 / \u2b07 9")
         self.assertIn("The Pirate Bay", fields["Source"])
         self.assertIn("vip", fields["Source"])
 
@@ -258,6 +271,107 @@ class TestBuildResultEmbed(unittest.TestCase):
         embed = build_result_embed(hit)
         self.assertLessEqual(len(embed.title), 256)
 
+
+class TestRepackHelpers(unittest.TestCase):
+    def test_extract_magnet_hash(self):
+        html = ('<a href="magnet:?xt=urn:btih:7CF4D7D93EF9BBB858F8B0FA78E4'
+                'CDCD4EC89A09&amp;dn=x">magnet</a>')
+        self.assertEqual(
+            game_torrents._extract_magnet_hash(html),
+            "7CF4D7D93EF9BBB858F8B0FA78E4CDCD4EC89A09")
+
+    def test_extract_magnet_hash_rejects_zero_and_missing(self):
+        self.assertIsNone(game_torrents._extract_magnet_hash("no magnet"))
+        self.assertIsNone(game_torrents._extract_magnet_hash(
+            "magnet:?xt=urn:btih:" + "0" * 40))
+
+    def test_extract_size_bytes(self):
+        self.assertEqual(
+            game_torrents._extract_size_bytes("Repack Size: 4.1 GB"),
+            int(4.1 * 10 ** 9))
+        self.assertEqual(
+            game_torrents._extract_size_bytes('Size: <strong>12 MB'),
+            12 * 10 ** 6)
+        self.assertIsNone(game_torrents._extract_size_bytes("no size here"))
+
+
+class TestRepackFallback(unittest.TestCase):
+    """apibay unreachable -> repack sites take over; all down -> friendly
+    error; reachable-but-empty -> 'no safe matches'."""
+
+    def setUp(self):
+        self.repack_calls = []
+
+        async def failing_apibay(query, cat=None):
+            raise TorrentError("Couldn't reach The Pirate Bay right now.")
+
+        async def fake_repack_search(base, query):
+            self.repack_calls.append(base)
+            return self.search_results.get(base, [])
+
+        async def fake_repack_get(url):
+            return POST_HTML
+
+        self._orig = (game_torrents._apibay_get, game_torrents._repack_search,
+                      game_torrents._repack_get)
+        game_torrents._apibay_get = failing_apibay
+        game_torrents._repack_search = fake_repack_search
+        game_torrents._repack_get = fake_repack_get
+        game_torrents._cache.clear()
+        self.search_results = {
+            "https://fitgirl-repacks.site": [
+                {"title": "Hollow Knight &#8211; v1.5", "url": "https://fit/"},
+            ],
+            "https://dodi-repacks.site": [],
+        }
+
+    def tearDown(self):
+        (game_torrents._apibay_get, game_torrents._repack_search,
+         game_torrents._repack_get) = self._orig
+        game_torrents._cache.clear()
+
+    def test_falls_back_to_repack_sites_when_apibay_down(self):
+        hits = _run(fetch_torrents("hollow knight", now=1000.0))
+        self.assertEqual(len(hits), 1)
+        hit = hits[0]
+        self.assertEqual(hit.site, "FitGirl")
+        self.assertIsNone(hit.seeders)
+        self.assertTrue(hit.magnet.startswith("magnet:?xt=urn:btih:"))
+        self.assertEqual(hit.size, int(4.1 * 10 ** 9))
+        self.assertEqual(len(self.repack_calls), 2)  # both sites searched
+
+    def test_all_sources_down_raises_unreachable_error(self):
+        async def failing_search(base, query):
+            raise TorrentError("down")
+
+        game_torrents._repack_search = failing_search
+        with self.assertRaises(TorrentError) as ctx:
+            _run(fetch_torrents("hollow knight", now=1000.0))
+        self.assertIn("Couldn't reach any torrent source", str(ctx.exception))
+
+    def test_reachable_but_empty_raises_no_matches(self):
+        self.search_results = {"https://fitgirl-repacks.site": [],
+                               "https://dodi-repacks.site": []}
+        with self.assertRaises(TorrentError) as ctx:
+            _run(fetch_torrents("hollow knight", now=1000.0))
+        self.assertIn("No safe matches", str(ctx.exception))
+
+    def test_repack_embed_shows_site_and_health(self):
+        hit = TorrentHit(
+            name="Hollow Knight", size=int(4.1 * 10 ** 9), seeders=None,
+            leechers=None, info_hash=HASH_A, magnet=build_magnet(HASH_A, "X"),
+            status="", category=0, added=0, site="FitGirl",
+            url="https://fitgirl-repacks.site/hollow-knight/")
+        embed = build_result_embed(hit)
+        fields = {f.name: f.value for f in embed.fields}
+        self.assertEqual(fields["Health"], "n/a (repack site)")
+        self.assertEqual(fields["Source"],
+                         "[FitGirl](https://fitgirl-repacks.site/hollow-knight/)")
+
+
+POST_HTML = ('<p>Repack Size: 4.1 GB</p>'
+             '<a href="magnet:?xt=urn:btih:7CF4D7D93EF9BBB858F8B0FA78E4'
+             'CDCD4EC89A09&amp;dn=hollow">magnet</a>')
 
 if __name__ == "__main__":
     unittest.main()
