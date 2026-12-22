@@ -22,6 +22,9 @@ import logging
 import os
 import re
 import shutil
+import subprocess
+import sys
+import time
 import uuid
 from collections import deque
 from dataclasses import dataclass
@@ -135,8 +138,36 @@ FFMPEG_PATH = (
 # Cap how many videos we pull from a YouTube playlist in one go.
 MAX_PLAYLIST_ITEMS = 100
 
-# Where downloaded track audio is cached (files are deleted as tracks finish).
+# Where downloaded track audio is cached. Files are kept across restarts
+# (keyed by YouTube video id) so replays and prefetch hits skip the
+# ~2-8s yt-dlp extraction entirely; see _yt_download_sync.
 AUDIO_CACHE_DIR = BASE_DIR / "audio_cache"
+
+# Audio format to request from yt-dlp: prefer the lowest-bitrate
+# audio-only stream (<=128k, ~2MB per 3min song) so transfer is as
+# short as possible on a slow VM link; fall back to <=160k, then any
+# audio-only stream. (Previously "bestaudio/best" picked ~135k-320k
+# streams, doubling transfer time on the first play.)
+YDL_FORMAT = "bestaudio[abr<=128]/bestaudio[abr<=160]/bestaudio/best"
+
+# Cap on the persistent audio cache, in bytes. Oldest files are evicted
+# (LRU by mtime) once the cache grows past this. Override with
+# AUDIO_CACHE_MAX_BYTES in .env.
+try:
+    AUDIO_CACHE_MAX_BYTES = int(os.getenv("AUDIO_CACHE_MAX_BYTES", str(2 * 1024**3)))
+except ValueError:
+    AUDIO_CACHE_MAX_BYTES = 2 * 1024**3
+
+# How many seconds to give a streaming yt-dlp pipe to prove itself
+# (still running after this grace) before falling back to a file
+# download. Healthy extractions take 2-8s, so a process that exits
+# within this window has failed (dead video / format error).
+STREAM_GRACE_SECONDS = 3.0
+
+# Files in the audio cache are named "<video_id>.<ext>" (plus a
+# "<video_id>.json" sidecar with title/duration). Anything else in the
+# directory (partial downloads, old uuid-named files) is disposable.
+CACHE_FILE_RE = re.compile(r"^([A-Za-z0-9_-]{11})\.(webm|m4a|mp3|ogg|opus|flac)$")
 
 YDL_FLAT_OPTS = {"quiet": True, "no_warnings": True, "extract_flat": True}
 
@@ -145,8 +176,12 @@ YDL_FLAT_OPTS = {"quiet": True, "no_warnings": True, "extract_flat": True}
 VOICE_LINGER_SECONDS = int(os.getenv("VOICE_LINGER_SECONDS", "300"))
 
 # How many upcoming tracks the prefetch worker keeps downloaded at most,
-# so a huge playlist doesn't fill the disk before it's played.
-MAX_PREFETCH_AHEAD = 3
+# so a huge playlist doesn't fill the disk before it's played. With
+# ~2MB tracks the persistent cache makes a deeper look-ahead cheap.
+try:
+    MAX_PREFETCH_AHEAD = int(os.getenv("MAX_PREFETCH_AHEAD", "4"))
+except ValueError:
+    MAX_PREFETCH_AHEAD = 4
 
 
 def load_config():
@@ -331,6 +366,7 @@ class Track:
     spotify_meta: SpotifyTrackMeta | None = None
     dl_future: asyncio.Future | None = None  # resolved when a prefetch download finishes
     dl_failed: bool = False                  # True once a download attempt has failed
+    stream_proc: subprocess.Popen | None = None  # yt-dlp pipe process (streaming plays only)
 
 
 def _fmt_duration(seconds):
@@ -381,6 +417,120 @@ def _is_youtube_url(url: str) -> bool:
     """True for youtube.com / youtu.be links (used to label the source)."""
     host = re.sub(r"^https?://", "", url, flags=re.I).split("/", 1)[0].lower()
     return host == "youtu.be" or host.endswith("youtube.com")
+
+
+def _video_id_from_url(url: str) -> str | None:
+    """Extract the YouTube video id from a watch / short / embed / live URL."""
+    if not url:
+        return None
+    m = re.search(r"(?:v=|youtu\.be/|/shorts/|/embed/|/live/|/v/)([A-Za-z0-9_-]{11})", url)
+    return m.group(1) if m else None
+
+
+def _is_cache_file(path) -> bool:
+    """True if `path` names a persistent-cache audio file (kept across plays)."""
+    return bool(path) and bool(CACHE_FILE_RE.match(os.path.basename(str(path))))
+
+
+def _cache_lookup(track):
+    """Return a cached audio file for `track`'s video id, or None.
+
+    Cache hits skip yt-dlp extraction entirely, so a replay starts in
+    well under a second. Metadata (title/duration) is restored from
+    the sidecar written when the file was first downloaded.
+    """
+    vid = _video_id_from_url(track.url or "")
+    if not vid or not AUDIO_CACHE_DIR.exists():
+        return None
+    try:
+        candidates = sorted(
+            (p for p in AUDIO_CACHE_DIR.iterdir()
+             if p.name.startswith(f"{vid}.") and p.is_file() and p.stat().st_size > 0
+             and not p.name.endswith((".part", ".ytdl", ".json"))),
+            key=lambda p: p.stat().st_mtime, reverse=True,
+        )
+    except OSError:
+        return None
+    if not candidates:
+        return None
+    path = str(candidates[0])
+    sidecar = AUDIO_CACHE_DIR / f"{vid}.json"
+    try:
+        if sidecar.exists():
+            meta = json.loads(sidecar.read_text())
+            if not track.title and meta.get("title"):
+                track.title = meta["title"]
+            if not track.duration and meta.get("duration"):
+                track.duration = meta["duration"]
+    except Exception:
+        pass
+    log.info("Audio cache hit for %s (%s)", vid, os.path.basename(path))
+    return path
+
+
+def _write_cache_sidecar(path, info):
+    """Record title/duration next to a freshly downloaded cache file."""
+    try:
+        if Path(path).parent != AUDIO_CACHE_DIR.resolve() and \
+                not str(path).startswith(str(AUDIO_CACHE_DIR)):
+            return  # only cache files get sidecars
+        m = CACHE_FILE_RE.match(os.path.basename(str(path)))
+        if not m:
+            return
+        AUDIO_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        (AUDIO_CACHE_DIR / f"{m.group(1)}.json").write_text(json.dumps({
+            "title": info.get("title") or "",
+            "duration": info.get("duration"),
+        }))
+    except Exception:
+        pass
+
+
+def _evict_audio_cache(protect=None):
+    """Drop the oldest cache files until under AUDIO_CACHE_MAX_BYTES.
+
+    Files touched in the last minute are kept: they are the track
+    currently playing or the prefetched next ones. `protect` (the file
+    just downloaded) is never evicted.
+    """
+    try:
+        files = [p for p in AUDIO_CACHE_DIR.iterdir()
+                 if p.is_file() and p.name.endswith((".webm", ".m4a", ".mp3", ".ogg", ".opus", ".flac"))]
+        total = sum(p.stat().st_size for p in files)
+        if total <= AUDIO_CACHE_MAX_BYTES:
+            return
+        now = time.time()
+        for p in sorted(files, key=lambda p: p.stat().st_mtime):
+            if total <= AUDIO_CACHE_MAX_BYTES:
+                break
+            if str(p) == str(protect) or now - p.stat().st_mtime < 60:
+                continue
+            try:
+                total -= p.stat().st_size
+                p.unlink()
+                sidecar = p.with_suffix(".json")
+                if sidecar.exists():
+                    sidecar.unlink()
+            except OSError:
+                pass
+    except OSError:
+        pass
+
+
+def _kill_stream_proc(track):
+    """Kill a track's yt-dlp pipe process, if any (idempotent)."""
+    proc = getattr(track, "stream_proc", None)
+    if proc is not None and proc.poll() is None:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+    if proc is not None:
+        try:
+            proc.wait(timeout=2)
+        except Exception:
+            pass
+    track.stream_proc = None
 
 
 async def _search_youtube_text(query: str):
@@ -543,22 +693,33 @@ def _yt_download_sync(track):
     Forbidden), so handing the URL straight to ffmpeg fails. yt-dlp's
     downloader satisfies those requirements, so we download the audio and
     play the local file.
+
+    Files are named by video id in the persistent audio cache, so a
+    repeat play (or a prefetch that already ran) is a cache hit and
+    skips yt-dlp extraction entirely.
     """
+    cached = _cache_lookup(track)
+    if cached:
+        return cached
     AUDIO_CACHE_DIR.mkdir(parents=True, exist_ok=True)
     opts = {
         "quiet": True,
         "no_warnings": True,
         "noplaylist": True,
-        "format": "bestaudio/best",
+        "format": YDL_FORMAT,
         # Faster, more resilient downloads: parallel fragments plus bounded
         # retries keep a flaky connection from truncating a track (which
         # would make playback -- and the queue -- end early).
-        "concurrent_fragment_downloads": 4,
-        "retries": 5,
-        "fragment_retries": 5,
-        "socket_timeout": 15,
-        "outtmpl": str(AUDIO_CACHE_DIR / f"{uuid.uuid4().hex[:8]}_%(id)s.%(ext)s"),
+        "concurrent_fragment_downloads": 8,
+        "retries": 3,
+        "fragment_retries": 3,
+        "socket_timeout": 10,
+        "force_ipv4": True,
+        # Deterministic name keyed by video id: enables the cache lookup
+        # above and lets yt-dlp reuse a completed file on retry.
+        "outtmpl": str(AUDIO_CACHE_DIR / "%(id)s.%(ext)s"),
     }
+    started = time.monotonic()
     with yt_dlp.YoutubeDL(opts) as ydl:
         try:
             info = ydl.extract_info(track.url, download=True)
@@ -589,12 +750,88 @@ def _yt_download_sync(track):
             track.duration = info["duration"]
         if not track.title and info.get("title"):
             track.title = info["title"]
+        _write_cache_sidecar(path, info)
+        _evict_audio_cache(protect=path)
+        log.info(
+            "Downloaded %s in %.1fs (%s)", track.title or track.url,
+            time.monotonic() - started, os.path.basename(path),
+        )
         return path
 
 
 async def download_track_audio(track):
     """Download a track's audio off the event loop."""
     return await asyncio.to_thread(_yt_download_sync, track)
+
+
+def _spawn_stream_proc(url: str) -> subprocess.Popen:
+    """Spawn a yt-dlp process streaming audio to stdout (for first-play).
+
+    Using the yt-dlp CLI (same version as the venv) means stdout is a
+    plain pipe ffmpeg can consume, and stderr stays separate -- the
+    Python API's outtmpl "-" would dump audio into this process's
+    stdout instead. Audio starts on the first fragment, so the full
+    file transfer no longer gates playback on a slow link.
+    """
+    return subprocess.Popen(
+        [sys.executable, "-m", "yt_dlp",
+         "--quiet", "--no-warnings", "--no-playlist",
+         "-f", YDL_FORMAT,
+         "--concurrent-fragments", "8",
+         "--retries", "3", "--fragment-retries", "3",
+         "--socket-timeout", "10", "--force-ipv4",
+         "-o", "-", url],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL,
+    )
+
+
+async def _stream_still_running(proc: subprocess.Popen) -> bool:
+    """True if `proc` is still running after STREAM_GRACE_SECONDS.
+
+    Healthy extractions take 2-8s, so a process that exits inside the
+    grace window has failed (dead video / bad format). Waiting here
+    costs nothing for a healthy stream: ffmpeg is not started yet,
+    and first audio is gated by yt-dlp's first fragment either way.
+    """
+    try:
+        await asyncio.to_thread(proc.wait, STREAM_GRACE_SECONDS)
+        return False  # exited (success or failure) -- fall back to download
+    except subprocess.TimeoutExpired:
+        return True
+    except Exception:
+        return proc.poll() is None
+
+
+async def _try_stream_track(track):
+    """Return a live yt-dlp pipe process for `track`, or None to use the file path.
+
+    Only for titled tracks with a direct URL: untitled single links
+    need a real download to learn their title, and Spotify tracks
+    must be matched to a YouTube URL first. Prefetched files always
+    win over streaming (they are already on disk).
+    """
+    if not track.url or not track.title or track.filepath:
+        return None
+    if track.dl_future is not None and not track.dl_future.done():
+        # Prefetch is already downloading this one -- reuse it.
+        return None
+    if _cache_lookup(track):
+        # Already downloaded -- the file path is faster than re-streaming.
+        return None
+    try:
+        proc = _spawn_stream_proc(track.url)
+    except Exception as exc:
+        log.warning("Could not spawn stream for %s: %s", track.title, exc)
+        return None
+    track.stream_proc = proc
+    if await _stream_still_running(proc):
+        log.info("Streaming %s (first fragment gates playback)", track.title)
+        return proc
+    # Exited within the grace window: likely a dead video or format
+    # error. Kill it and let the download path (with its title-search
+    # fallback) handle it.
+    _kill_stream_proc(track)
+    return None
 
 
 class GuildMusic:
@@ -653,11 +890,15 @@ class EpicBot(discord.Client):
         self.music_guilds = {}
         self.movie_votes = {}  # guild_id -> active MovieVote (in-memory)
         self.game_votes = {}   # guild_id -> active GameVote (in-memory)
-        # Clear leftover audio files from previous runs (e.g. after a crash).
+        # Clean up partial / disposable leftovers from previous runs, but
+        # keep the persistent audio cache (files keyed by video id) so
+        # replays don't pay extraction again after a restart.
         try:
             if AUDIO_CACHE_DIR.exists():
                 for leftover in AUDIO_CACHE_DIR.iterdir():
                     try:
+                        if _is_cache_file(leftover) or leftover.name.endswith(".json"):
+                            continue
                         leftover.unlink()
                     except OSError:
                         pass
@@ -821,9 +1062,14 @@ class EpicBot(discord.Client):
 
     @staticmethod
     def _delete_track_file(track):
-        """Remove a track's downloaded audio file."""
+        """Remove a track's audio file, unless it is a persistent-cache file.
+
+        Cache files are kept across plays and restarts so replays start
+        instantly; only stray non-cache downloads are removed.
+        """
+        _kill_stream_proc(track)
         path = track.filepath
-        if path:
+        if path and not _is_cache_file(path):
             try:
                 os.remove(path)
             except OSError:
@@ -831,9 +1077,10 @@ class EpicBot(discord.Client):
 
     @staticmethod
     def _purge_queue_files(gm):
-        """Delete audio files of queued (not yet played) tracks."""
+        """Drop queued tracks' file references (keeping cache files on disk)."""
         for t in list(gm.queue):
-            if t.filepath:
+            _kill_stream_proc(t)
+            if t.filepath and not _is_cache_file(t.filepath):
                 try:
                     os.remove(t.filepath)
                 except OSError:
@@ -897,22 +1144,24 @@ class EpicBot(discord.Client):
                 track = None
                 fut = None
                 async with gm.lock:
-                    vc = gm.guild.voice_client
-                    connected = vc is not None and vc.is_connected()
-                    if connected:
-                        pending = [
-                            t for t in gm.queue
-                            if not t.filepath and not t.dl_failed and t.dl_future is None
-                        ]
-                        # Cap how far ahead we download: count tracks already
-                        # on disk but not played yet. Comparing against the
-                        # whole undownloaded backlog instead would never fire
-                        # for playlists longer than MAX_PREFETCH_AHEAD.
-                        downloaded_ahead = sum(1 for t in gm.queue if t.filepath)
-                        if pending and downloaded_ahead + 1 <= MAX_PREFETCH_AHEAD:
-                            track = pending[0]
-                            fut = loop.create_future()
-                            track.dl_future = fut
+                    # No voice-connection gate: prefetching while the bot is
+                    # still connecting overlaps the download with the
+                    # connect, so the first track can start the moment
+                    # the voice channel is ready. Cache files make this
+                    # cheap even for long playlists.
+                    pending = [
+                        t for t in gm.queue
+                        if not t.filepath and not t.dl_failed and t.dl_future is None
+                    ]
+                    # Cap how far ahead we download: count tracks already
+                    # on disk but not played yet. Comparing against the
+                    # whole undownloaded backlog instead would never fire
+                    # for playlists longer than MAX_PREFETCH_AHEAD.
+                    downloaded_ahead = sum(1 for t in gm.queue if t.filepath)
+                    if pending and downloaded_ahead + 1 <= MAX_PREFETCH_AHEAD:
+                        track = pending[0]
+                        fut = loop.create_future()
+                        track.dl_future = fut
                 if track is None or fut is None:
                     await gm.prefetch_wake.wait()
                     continue
@@ -1024,6 +1273,61 @@ class EpicBot(discord.Client):
                         gm.loading_track = None
                         continue
 
+                play_started_at = time.monotonic()
+
+                # First-play fast path: stream audio from yt-dlp so the
+                # first fragment (not the full download) gates playback.
+                # Prefetched / cached tracks skip this and use the file.
+                # Spotify tracks need their YouTube match first.
+                if not track.url and track.spotify_meta is not None:
+                    try:
+                        yt_url, yt_dur, _ = await _match_spotify_track_on_youtube(track.spotify_meta)
+                        track.url = yt_url
+                        if not track.duration and yt_dur:
+                            track.duration = yt_dur
+                    except Exception:
+                        pass  # download path retries and reports the error
+                stream_proc = await _try_stream_track(track) if not track.filepath else None
+                if stream_proc is not None:
+                    async with gm.lock:
+                        if gm.skip_loading:
+                            _kill_stream_proc(track)
+                            gm.skip_loading = False
+                            gm.loading_track = None
+                            continue
+                        vc = gm.guild.voice_client
+                        if vc is None or not vc.is_connected():
+                            _kill_stream_proc(track)
+                            self._purge_queue_files(gm)
+                            gm.queue.clear()
+                            gm.current = None
+                            gm.loading_track = None
+                            return
+                        gm.current = track
+                        self._cancel_linger(gm)
+                        gm.loading_track = None
+                        audio = discord.FFmpegPCMAudio(
+                            stream_proc.stdout,
+                            executable=FFMPEG_PATH or "ffmpeg",
+                            pipe=True,
+                            before_options="-vn -loglevel error",
+                        )
+                        try:
+                            vc.play(audio, after=self._after_cb(gm))
+                        except Exception as exc:
+                            log.error("Failed to start stream playback in %s: %s", gm.guild.name, exc)
+                            _kill_stream_proc(track)
+                            gm.current = None
+                            started = False
+                        else:
+                            started = True
+                    if not started:
+                        await self._post(gm, content="\u26a0\ufe0f Couldn't start playback for that track.")
+                        continue
+                    log.info("Playing %s (stream, %.1fs to vc.play)", track.title, time.monotonic() - play_started_at)
+                    await self._post(gm, embed=build_now_playing_embed(track))
+                    return
+
                 # Audio is usually already on disk thanks to the prefetch
                 # worker, so this returns almost instantly for queued tracks.
                 try:
@@ -1076,6 +1380,7 @@ class EpicBot(discord.Client):
                 if not started:
                     await self._post(gm, content="\u26a0\ufe0f Couldn't start playback for that track.")
                     continue
+                log.info("Playing %s (file, %.1fs to vc.play)", track.title, time.monotonic() - play_started_at)
                 await self._post(gm, embed=build_now_playing_embed(track))
                 return
 
@@ -1471,8 +1776,22 @@ async def cmd_play(interaction, query: str):
         # Cancel any pending "leave after idle" first, so the bot can't
         # disconnect while a request is still being processed.
         bot._cancel_linger(gm)
-        await bot._ensure_voice(interaction)
-        tracks, note = await resolve_track(query, interaction.user.display_name)
+        # Connect to voice and resolve the query in parallel: both take
+        # ~1-2s of network time, and previously they ran back to back.
+        # The prefetch worker then starts downloading as soon as the
+        # queue is filled, overlapping with the followup below.
+        voice_task = asyncio.create_task(bot._ensure_voice(interaction))
+        resolve_task = asyncio.create_task(
+            resolve_track(query, interaction.user.display_name)
+        )
+        voice_res, resolve_res = await asyncio.gather(
+            voice_task, resolve_task, return_exceptions=True
+        )
+        if isinstance(voice_res, BaseException):
+            raise voice_res
+        if isinstance(resolve_res, BaseException):
+            raise resolve_res
+        tracks, note = resolve_res
         async with gm.lock:
             gm.channel = interaction.channel
             gm.queue.extend(tracks)

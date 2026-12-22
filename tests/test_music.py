@@ -180,5 +180,168 @@ class TestUnavailableFallback(unittest.TestCase):
         return UntitledYDL
 
 
+class TestCacheHelpers(unittest.TestCase):
+    def test_video_id_from_url(self):
+        self.assertEqual(
+            botmod._video_id_from_url("https://www.youtube.com/watch?v=cimoNqiulUE"),
+            "cimoNqiulUE")
+        self.assertEqual(
+            botmod._video_id_from_url("https://youtu.be/cimoNqiulUE?t=10"),
+            "cimoNqiulUE")
+        self.assertEqual(
+            botmod._video_id_from_url("https://www.youtube.com/shorts/cimoNqiulUE"),
+            "cimoNqiulUE")
+        self.assertEqual(
+            botmod._video_id_from_url("https://www.youtube.com/embed/cimoNqiulUE"),
+            "cimoNqiulUE")
+        self.assertIsNone(botmod._video_id_from_url("https://example.com/watch?v=short"))
+        self.assertIsNone(botmod._video_id_from_url(""))
+
+    def test_is_cache_file(self):
+        self.assertTrue(botmod._is_cache_file("/x/cimoNqiulUE.webm"))
+        self.assertTrue(botmod._is_cache_file("cimoNqiulUE.m4a"))
+        self.assertFalse(botmod._is_cache_file("/x/abc123.webm"))
+        self.assertFalse(botmod._is_cache_file("/x/deadbeef_cimoNqiulUE.webm"))
+        self.assertFalse(botmod._is_cache_file(None))
+
+    def test_cache_hit_skips_yt_dlp(self):
+        """A cached file (plus sidecar) is returned without touching yt-dlp."""
+        with tempfile.TemporaryDirectory() as td:
+            orig_dir, orig_ydlp = botmod.AUDIO_CACHE_DIR, botmod.yt_dlp
+            botmod.AUDIO_CACHE_DIR = __import__("pathlib").Path(td)
+            try:
+                path = botmod.AUDIO_CACHE_DIR / "cimoNqiulUE.webm"
+                path.write_bytes(b"fake audio")
+                (botmod.AUDIO_CACHE_DIR / "cimoNqiulUE.json").write_text(
+                    '{"title": "Headlines", "duration": 236}')
+                botmod.yt_dlp = None  # would crash if called
+                track = Track(url="https://www.youtube.com/watch?v=cimoNqiulUE",
+                              title="", source="YouTube")
+                self.assertEqual(botmod._yt_download_sync(track), str(path))
+                self.assertEqual(track.title, "Headlines")
+                self.assertEqual(track.duration, 236)
+            finally:
+                botmod.AUDIO_CACHE_DIR, botmod.yt_dlp = orig_dir, orig_ydlp
+
+    def test_cache_lookup_miss(self):
+        with tempfile.TemporaryDirectory() as td:
+            orig_dir = botmod.AUDIO_CACHE_DIR
+            botmod.AUDIO_CACHE_DIR = __import__("pathlib").Path(td)
+            try:
+                track = Track(url="https://www.youtube.com/watch?v=cimoNqiulUE",
+                              title="x", source="YouTube")
+                self.assertIsNone(botmod._cache_lookup(track))
+            finally:
+                botmod.AUDIO_CACHE_DIR = orig_dir
+
+    def test_eviction_drops_oldest_over_cap(self):
+        with tempfile.TemporaryDirectory() as td:
+            orig_dir, orig_cap = botmod.AUDIO_CACHE_DIR, botmod.AUDIO_CACHE_MAX_BYTES
+            botmod.AUDIO_CACHE_DIR = __import__("pathlib").Path(td)
+            botmod.AUDIO_CACHE_MAX_BYTES = 10
+            try:
+                old = botmod.AUDIO_CACHE_DIR / "AAAAAAAAAAA.webm"
+                old.write_bytes(b"0123456789")
+                os.utime(old, (0, 0))  # old enough to evict
+                keep = botmod.AUDIO_CACHE_DIR / "BBBBBBBBBBB.webm"
+                keep.write_bytes(b"0123456789")
+                botmod._evict_audio_cache(protect=str(keep))
+                self.assertFalse(old.exists())
+                self.assertTrue(keep.exists())
+            finally:
+                botmod.AUDIO_CACHE_DIR, botmod.AUDIO_CACHE_MAX_BYTES = orig_dir, orig_cap
+
+    def test_delete_track_file_preserves_cache(self):
+        with tempfile.TemporaryDirectory() as td:
+            cached = os.path.join(td, "cimoNqiulUE.webm")
+            stray = os.path.join(td, "abc123.webm")
+            open(cached, "wb").close()
+            open(stray, "wb").close()
+            botmod.bot._delete_track_file(Track(url="x", title="t", source="YouTube",
+                                               filepath=cached))
+            botmod.bot._delete_track_file(Track(url="x", title="t", source="YouTube",
+                                               filepath=stray))
+            self.assertTrue(os.path.exists(cached))
+            self.assertFalse(os.path.exists(stray))
+
+
+class TestStreamGuards(unittest.IsolatedAsyncioTestCase):
+    async def test_stream_skips_untitled_or_inflight(self):
+        # Untitled single links need a real download to learn the title.
+        self.assertIsNone(await botmod._try_stream_track(
+            Track(url="https://www.youtube.com/watch?v=cimoNqiulUE", title="",
+                  source="YouTube")))
+        # Already on disk: use the file.
+        self.assertIsNone(await botmod._try_stream_track(
+            Track(url="https://www.youtube.com/watch?v=cimoNqiulUE", title="x",
+                  source="YouTube", filepath="/fake/path")))
+        # Prefetch already downloading this track: reuse it.
+        track = Track(url="https://www.youtube.com/watch?v=cimoNqiulUE", title="x",
+                      source="YouTube")
+        track.dl_future = asyncio.Future()
+        self.assertIsNone(await botmod._try_stream_track(track))
+
+
+class TestStreamGraceFallback(unittest.IsolatedAsyncioTestCase):
+    async def test_exited_proc_falls_back(self):
+        """A yt-dlp pipe that exits within the grace window is not played;
+        _try_stream_track returns None so the download path (with its
+        dead-video fallback) can handle it."""
+        class FakeProc:
+            def __init__(self):
+                self.stdout = __import__("io").BytesIO(b"")
+                self.killed = False
+
+            def poll(self):
+                return 0
+
+            def wait(self, timeout=None):
+                return 0
+
+            def kill(self):
+                self.killed = True
+
+        orig_spawn = botmod._spawn_stream_proc
+        botmod._spawn_stream_proc = lambda url: FakeProc()
+        try:
+            track = Track(url="https://www.youtube.com/watch?v=cimoNqiulUE",
+                          title="Headlines", source="YouTube")
+            self.assertIsNone(await botmod._try_stream_track(track))
+            self.assertIsNone(track.stream_proc)
+        finally:
+            botmod._spawn_stream_proc = orig_spawn
+
+
+class TestPrefetchWithoutVoice(unittest.IsolatedAsyncioTestCase):
+    async def test_prefetches_while_disconnected(self):
+        """Prefetch must run even when the bot is not in a voice channel,
+        so the first download overlaps the voice connect."""
+        class DisconnectedGuild:
+            name = "FakeGuild"
+            voice_client = None
+
+        gm = GuildMusic(DisconnectedGuild())
+        gm.queue.extend(_make_queue(3))
+        downloaded = []
+
+        async def fake_download(track):
+            downloaded.append(track.title)
+            return "/fake/path"
+
+        orig_download = botmod.download_track_audio
+        botmod.download_track_audio = fake_download
+        task = asyncio.create_task(botmod.bot._prefetch_loop(gm))
+        try:
+            await asyncio.sleep(0.3)
+            self.assertEqual(downloaded, ["Song 0", "Song 1", "Song 2"])
+        finally:
+            botmod.download_track_audio = orig_download
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+
+
 if __name__ == "__main__":
     unittest.main()
