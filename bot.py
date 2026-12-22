@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """
-Epic Games Free Game Bot + Music + Movie Night + Game Night
------------------------------------------------------------
+Epic Games Free Game Bot + Music + Movie Night + Game Night + Torrents
+-----------------------------------------------------------------------
 A Discord bot that keeps you posted on the latest free games from the
 Epic Games Store, doubles as a music bot (YouTube/Spotify links streamed
 into a voice channel), runs movie-night votes (TMDb candidates, button
-vote, scheduled watch party), and runs game-night votes: pick co-op,
-party, surprise, or free browser games, vote with buttons, and schedule
-the winning game as a Discord Scheduled Event.
+vote, scheduled watch party), runs game-night votes: pick co-op, party,
+surprise, or free browser games, vote with buttons, and schedule the
+winning game as a Discord Scheduled Event, and finds safe magnet links
+for torrented games (/torrent, The Pirate Bay via apibay.org).
 
 100% free & open source. Uses Epic's public unauthenticated store API,
 public YouTube/Spotify endpoints, TMDb's free API tier (TMDB_API_KEY in
@@ -49,6 +50,11 @@ from game_night import (
     compute_winner as compute_game_winner,
     fetch_candidates as fetch_game_candidates,
     fetch_extras as fetch_game_extras,
+)
+from game_torrents import (
+    TorrentError,
+    build_result_embed as build_torrent_embed,
+    fetch_torrents,
 )
 from movie_night import (
     DEFAULT_VOTE_HOURS,
@@ -1761,6 +1767,39 @@ async def cmd_set_channel(interaction, channel: discord.TextChannel):
 
 
 # ---------------------------------------------------------------------------
+# Torrent search slash command
+# ---------------------------------------------------------------------------
+@bot.tree.command(
+    name="torrent",
+    description="Find safe magnet links to download a game (The Pirate Bay).",
+)
+@app_commands.describe(query="The game to search for (e.g. hollow knight)")
+async def cmd_torrent(interaction, query: str):
+    try:
+        await interaction.response.defer(ephemeral=True)
+        hits = await fetch_torrents(query)
+    except TorrentError as exc:
+        message = f"\u26a0\ufe0f {exc}"
+        if interaction.response.is_done():
+            await interaction.followup.send(message, ephemeral=True)
+        else:
+            await interaction.response.send_message(message, ephemeral=True)
+        return
+    except Exception as exc:
+        log.error("torrent command failed: %s", exc, exc_info=True)
+        message = ("\u26a0\ufe0f Something went wrong — check the bot's "
+                   "console for details.")
+        if interaction.response.is_done():
+            await interaction.followup.send(message, ephemeral=True)
+        else:
+            await interaction.response.send_message(message, ephemeral=True)
+        return
+    # Only the requester sees the results (ephemeral).
+    await interaction.followup.send(
+        embeds=[build_torrent_embed(h) for h in hits], ephemeral=True)
+
+
+# ---------------------------------------------------------------------------
 # Music slash commands
 # ---------------------------------------------------------------------------
 @bot.tree.command(name="play", description="Play music by song name, YouTube link/playlist, or Spotify link.")
@@ -1970,6 +2009,9 @@ async def cmd_help(interaction):
             "Same button voting as movie night; the winner gets a **Schedule game "
             "night** button. Co-op/party/surprise need a free RAWG key (RAWG_API_KEY "
             "in .env); browser mode works without one.\n\n"
+            "**Game torrents**\n"
+            "• **/torrent** — search The Pirate Bay for a game and get up to two "
+            "safe magnet links (only you see the results)\n\n"
             "Spotify links play the YouTube match (Spotify doesn't allow bots to stream "
             "their own audio). Music needs this bot process running with ffmpeg installed."
         ),

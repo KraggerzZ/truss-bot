@@ -15,6 +15,9 @@ A free, open-source Discord bot for gaming and movie-night servers:
 - **Game night** — `/gamenight` helps members pick a game to play together:
   co-op, party, surprise, or free browser-game modes, the same button voting
   and Discord-event scheduling as movie night. Browser mode needs no API key.
+- **Game torrents** — `/torrent <game>` searches The Pirate Bay and replies
+  (visible only to you) with up to two validated magnet links — filtered by
+  seeder health, ranked by relevance. No API key needed.
 
 - 100% free to use and build
 - No API keys, no paid services — Epic's public store API, YouTube via yt-dlp,
@@ -77,6 +80,26 @@ A free, open-source Discord bot for gaming and movie-night servers:
   form as movie night.
 - Co-op/party/surprise modes need a free RAWG API key (`RAWG_API_KEY` in `.env`,
   instant at <https://rawg.io/apidocs>). Browser mode works without any key.
+
+### Game torrents
+
+- **`/torrent <game>`** — searches The Pirate Bay through the public, keyless
+  [apibay.org](https://apibay.org) JSON API and replies **ephemerally**: only
+  you see the results.
+- **Safe by construction** — every result is a magnet link built from a
+  validated 40-character info hash (never a scraped download page or a random
+  `.exe`). Only the Games category tree is searched, only torrents with at
+  least 5 seeders are offered, and duplicates (same info hash) are collapsed.
+- **Ranked, not dumped** — exact phrase matches outrank partial ones, known
+  repack groups (FitGirl, DODI, GGOy, CODEX, …) get a trust bonus, and
+  update-only torrents are demoted unless you ask for an update. You get the
+  best match plus at most one genuinely relevant mirror.
+- **Cached** — identical queries within 10 minutes are served from cache, so
+  repeated searches don't hammer the API.
+- Paste a magnet into qBittorrent, Transmission, or any torrent client. It's
+  peer-to-peer: only run files from uploaders you trust.
+- Tweaks (seeder floor, result cap) are constants at the top of
+  `game_torrents.py`.
 
 ## Setup
 
