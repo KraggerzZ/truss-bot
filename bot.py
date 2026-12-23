@@ -326,9 +326,11 @@ def load_config():
 
 
 def save_config(cfg):
-    """Persist the bot config to disk."""
+    """Persist the bot config to disk (atomically, via a temp file)."""
     try:
-        CONFIG_FILE.write_text(json.dumps(cfg, indent=2))
+        tmp = CONFIG_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(cfg, indent=2))
+        os.replace(tmp, CONFIG_FILE)
     except Exception as exc:
         log.warning("Could not save config file: %s", exc)
 
@@ -1205,7 +1207,9 @@ class EpicBot(discord.Client):
         log.info("Logged in as %s (%s)", self.user, self.user.id)
         # Syncing commands and the initial free-game check are independent:
         # run them together so startup (and first announcement) is faster.
-        await asyncio.gather(self._sync_commands(), self._check_and_announce())
+        # return_exceptions so one failing half cannot cancel the other.
+        await asyncio.gather(self._sync_commands(), self._check_and_announce(),
+                             return_exceptions=True)
         # In once-mode we're done -- shut the client down and let the process exit.
         if self.once_mode:
             log.info("Once-mode complete; closing the client.")
@@ -1648,12 +1652,13 @@ class EpicBot(discord.Client):
                         self._cancel_linger(gm)
                         self._schedule_empty_check(gm)
                         gm.loading_track = None
-                        audio = BufferedStreamAudio(
-                            track.url,
-                            executable=FFMPEG_PATH or "ffmpeg",
-                            before_options=FFMPEG_STREAM_BEFORE_OPTS,
-                        )
+                        audio = None
                         try:
+                            audio = BufferedStreamAudio(
+                                track.url,
+                                executable=FFMPEG_PATH or "ffmpeg",
+                                before_options=FFMPEG_STREAM_BEFORE_OPTS,
+                            )
                             vc.play(
                                 audio, after=self._after_cb(gm),
                                 bitrate=192, fec=True, expected_packet_loss=0.1,
@@ -1666,6 +1671,11 @@ class EpicBot(discord.Client):
                                 gm.guild.name,
                                 exc,
                             )
+                            if audio is not None:
+                                try:
+                                    audio.cleanup()
+                                except Exception:
+                                    pass
                             gm.current = None
                             started = False
                         else:
@@ -1744,13 +1754,13 @@ class EpicBot(discord.Client):
                         self._cancel_linger(gm)
                         self._schedule_empty_check(gm)
                         gm.loading_track = None
-                        audio = discord.FFmpegPCMAudio(
-                            stream_proc.stdout,
-                            executable=FFMPEG_PATH or "ffmpeg",
-                            pipe=True,
-                            before_options="-vn -loglevel error",
-                        )
                         try:
+                            audio = discord.FFmpegPCMAudio(
+                                stream_proc.stdout,
+                                executable=FFMPEG_PATH or "ffmpeg",
+                                pipe=True,
+                                before_options="-vn -loglevel error",
+                            )
                             vc.play(audio, after=self._after_cb(gm))
                         except Exception as exc:
                             log.error("Failed to start stream playback in %s: %s", gm.guild.name, exc)
@@ -1805,8 +1815,8 @@ class EpicBot(discord.Client):
                     self._cancel_linger(gm)
                     self._schedule_empty_check(gm)
                     gm.loading_track = None
-                    audio = discord.FFmpegPCMAudio(track.filepath, executable=FFMPEG_PATH or "ffmpeg")
                     try:
+                        audio = discord.FFmpegPCMAudio(track.filepath, executable=FFMPEG_PATH or "ffmpeg")
                         vc.play(audio, after=self._after_cb(gm))
                     except Exception as exc:
                         log.error("Failed to start playback in %s: %s", gm.guild.name, exc)
@@ -1989,7 +1999,11 @@ class EpicBot(discord.Client):
             return  # already ended or replaced
         self.movie_votes.pop(vote.guild_id, None)
         if vote.end_task is not None and not vote.end_task.done():
-            vote.end_task.cancel()
+            try:
+                if vote.end_task is not asyncio.current_task():
+                    vote.end_task.cancel()  # don't cancel ourselves mid-announce
+            except RuntimeError:
+                vote.end_task.cancel()
         vote.end_task = None
 
         # Grey out the vote buttons so late clicks can't reopen anything.
@@ -2108,7 +2122,11 @@ class EpicBot(discord.Client):
             return  # already ended or replaced
         self.game_votes.pop(vote.guild_id, None)
         if vote.end_task is not None and not vote.end_task.done():
-            vote.end_task.cancel()
+            try:
+                if vote.end_task is not asyncio.current_task():
+                    vote.end_task.cancel()  # don't cancel ourselves mid-announce
+            except RuntimeError:
+                vote.end_task.cancel()
         vote.end_task = None
 
         # Grey out the vote buttons so late clicks can't reopen anything.
@@ -2245,6 +2263,10 @@ async def cmd_next(interaction):
 @bot.tree.command(name="set_channel", description="Set the channel where free game announcements are posted (admin only).")
 async def cmd_set_channel(interaction, channel: discord.TextChannel):
     guild = interaction.guild
+    if guild is None:
+        await interaction.response.send_message(
+            "Set the announcement channel inside a server.", ephemeral=True)
+        return
     user = interaction.user
     is_admin = guild.owner == user or user.guild_permissions.manage_guild
     if not is_admin:
@@ -2301,6 +2323,7 @@ async def cmd_torrent(interaction, query: str):
 @app_commands.describe(query="A song name (e.g. drake headlines), YouTube link/playlist, or Spotify link")
 async def cmd_play(interaction, query: str):
     gm = None
+    idle = False  # set inside the lock below; reset on failure so it can't stick
     try:
         if interaction.guild is None:
             raise MusicError("Music commands only work inside a server.")
@@ -2365,6 +2388,8 @@ async def cmd_play(interaction, query: str):
         else:
             await interaction.response.send_message(message, ephemeral=True)
         if gm is not None:
+            if idle:
+                gm.loading = False  # no _play_next was started; don't wedge
             # Keep the idle-leave timer running if we're still sitting in voice.
             bot._schedule_linger_disconnect(gm)
     except Exception as exc:
@@ -2375,6 +2400,8 @@ async def cmd_play(interaction, query: str):
         else:
             await interaction.response.send_message(message, ephemeral=True)
         if gm is not None:
+            if idle:
+                gm.loading = False  # no _play_next was started; don't wedge
             bot._schedule_linger_disconnect(gm)
 
 
