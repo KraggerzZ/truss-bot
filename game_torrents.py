@@ -390,13 +390,16 @@ async def _repack_hits(query: str) -> tuple[list[TorrentHit], bool]:
     """
     candidates: list[TorrentHit] = []
     any_ok = False
-    for site, base in REPACK_SITES:
-        try:
-            results = await _repack_search(base, query)
-        except (TorrentError, aiohttp.ClientError, TimeoutError,
-                ValueError) as exc:
+    # Independent sites: search them concurrently (order preserved by
+    # gather, so site attribution and ranking below are unchanged).
+    search_results = await asyncio.gather(
+        *(_repack_search(base, query) for _, base in REPACK_SITES),
+        return_exceptions=True,
+    )
+    for (site, _base), results in zip(REPACK_SITES, search_results):
+        if isinstance(results, Exception):
             log.warning("repack search failed for %r on %s: %s",
-                        query, site, exc)
+                        query, site, results)
             continue
         any_ok = True
         for item in results[:5]:
@@ -419,13 +422,16 @@ async def _repack_hits(query: str) -> tuple[list[TorrentHit], bool]:
         hit.score, hit.relevance = _score_hit(hit, query)
     candidates.sort(key=lambda h: (-h.score, h.name.lower()))
 
+    # Fetch the top posts concurrently, then keep ranked order and cap:
+    # same selection as fetching one-by-one, just faster.
+    pages = await asyncio.gather(
+        *(_repack_get(hit.url) for hit in candidates[:4]),
+        return_exceptions=True,
+    )
     hits: list[TorrentHit] = []
-    for hit in candidates[:4]:
-        try:
-            page = await _repack_get(hit.url)
-        except (TorrentError, aiohttp.ClientError, TimeoutError,
-                ValueError) as exc:
-            log.warning("repack post fetch failed for %s: %s", hit.url, exc)
+    for hit, page in zip(candidates[:4], pages):
+        if isinstance(page, Exception):
+            log.warning("repack post fetch failed for %s: %s", hit.url, page)
             continue
         info_hash = _extract_magnet_hash(page)
         if not info_hash:

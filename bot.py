@@ -303,8 +303,21 @@ def parse_free_games(elements):
     return current, upcoming
 
 
+# Short-lived cache for get_free_games(): /free and /next (and a rapid
+# second hourly check) otherwise re-fetch the same feed. Free games rotate
+# weekly, so 5 minutes of staleness is invisible to users but saves a
+# network round-trip on repeat lookups. Failures are never cached.
+FREE_GAMES_CACHE_TTL = 300
+_free_games_cache: tuple[float, tuple, tuple] | None = None
+
+
 async def get_free_games():
     """Return (current_free_games, upcoming_free_games)."""
+    global _free_games_cache
+    if _free_games_cache is not None:
+        fetched_at, current, upcoming = _free_games_cache
+        if time.monotonic() - fetched_at < FREE_GAMES_CACHE_TTL:
+            return current, upcoming
     data = await fetch_free_games()
     elements = (
         data.get("data", {})
@@ -312,7 +325,9 @@ async def get_free_games():
         .get("searchStore", {})
         .get("elements", [])
     )
-    return parse_free_games(elements)
+    parsed = parse_free_games(elements)
+    _free_games_cache = (time.monotonic(), parsed[0], parsed[1])
+    return parsed
 
 # ---------------------------------------------------------------------------
 # Embeds
@@ -993,22 +1008,23 @@ class EpicBot(discord.Client):
             save_config(config)
             return
 
+        # Build the embeds once and reuse them across guilds (Discord
+        # serializes them per send, so no per-guild rebuild is needed).
+        embeds = [build_free_game_embed(g) for g in current]
+        if upcoming and embeds:
+            nxt = upcoming[0]
+            try:
+                embeds[0].add_field(
+                    name="\u23f3 Next up",
+                    value=f"{nxt['title']} \u00b7 {_format_window(nxt['start'], nxt['end'])}",
+                    inline=False,
+                )
+            except Exception:
+                pass
         for guild in self.guilds:
             channel = self._announcement_channel_for(guild)
             if not channel:
                 continue
-            embeds = [build_free_game_embed(g) for g in current]
-            # Add a "next up" note to the first embed if available.
-            if upcoming and embeds:
-                nxt = upcoming[0]
-                try:
-                    embeds[0].add_field(
-                        name="\u23f3 Next up",
-                        value=f"{nxt['title']} \u00b7 {_format_window(nxt['start'], nxt['end'])}",
-                        inline=False,
-                    )
-                except Exception:
-                    pass
             try:
                 await channel.send(embeds=embeds)
                 log.info("Announced free game(s) in %s (%s)", guild.name, channel.name)
@@ -1714,37 +1730,40 @@ bot = EpicBot()
 # ---------------------------------------------------------------------------
 @bot.tree.command(name="free", description="Show the current free game(s) on the Epic Games Store.")
 async def cmd_free(interaction):
+    # Defer first: a cold fetch can outlast Discord's 3s ack window.
+    await interaction.response.defer()
     try:
         current, upcoming = await get_free_games()
     except Exception:
-        await interaction.response.send_message(
+        await interaction.followup.send(
             "Couldn't reach the Epic Games Store right now. Try again in a bit.",
             ephemeral=True,
         )
         return
     if not current and not upcoming:
-        await interaction.response.send_message("No free games found right now.", ephemeral=True)
+        await interaction.followup.send("No free games found right now.", ephemeral=True)
         return
     embeds = [build_free_game_embed(g) for g in current]
     embeds += [build_free_game_embed(g, is_upcoming=True) for g in upcoming]
-    await interaction.response.send_message(embeds=embeds)
+    await interaction.followup.send(embeds=embeds)
 
 
 @bot.tree.command(name="next", description="Show the upcoming free game(s) on the Epic Games Store.")
 async def cmd_next(interaction):
+    await interaction.response.defer()
     try:
         _, upcoming = await get_free_games()
     except Exception:
-        await interaction.response.send_message(
+        await interaction.followup.send(
             "Couldn't reach the Epic Games Store right now. Try again in a bit.",
             ephemeral=True,
         )
         return
     if not upcoming:
-        await interaction.response.send_message("No upcoming free games found right now.", ephemeral=True)
+        await interaction.followup.send("No upcoming free games found right now.", ephemeral=True)
         return
     embeds = [build_free_game_embed(g, is_upcoming=True) for g in upcoming]
-    await interaction.response.send_message(embeds=embeds)
+    await interaction.followup.send(embeds=embeds)
 
 
 @bot.tree.command(name="set_channel", description="Set the channel where free game announcements are posted (admin only).")

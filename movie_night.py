@@ -197,30 +197,40 @@ async def fetch_candidates(api_key, genre=None, limit=MAX_CANDIDATES, now=None):
 
 
 async def fetch_extras(api_key, candidate):
-    """Fetch runtime, poster and trailer link for a candidate (best effort)."""
+    """Fetch runtime, poster and trailer link for a candidate (best effort).
+
+    Details and videos are independent, so fetch them concurrently:
+    the winner announcement appears in roughly one round-trip instead of two.
+    """
     info = {"runtime": None, "poster": None, "trailer": None}
-    try:
-        details = await _tmdb_get(api_key, f"/movie/{candidate.tmdb_id}")
-        info["runtime"] = details.get("runtime")
-        poster = details.get("poster_path")
+    details_res, videos_res = await asyncio.gather(
+        _tmdb_get(api_key, f"/movie/{candidate.tmdb_id}"),
+        _tmdb_get(api_key, f"/movie/{candidate.tmdb_id}/videos"),
+        return_exceptions=True,
+    )
+    if isinstance(details_res, MovieError):
+        log.warning("TMDb details failed for %s: %s", candidate.title, details_res)
+    elif isinstance(details_res, Exception):
+        log.warning("TMDb details failed for %s: %s", candidate.title, details_res)
+    else:
+        info["runtime"] = details_res.get("runtime")
+        poster = details_res.get("poster_path")
         if poster:
             info["poster"] = TMDB_IMG + poster
-    except MovieError as exc:
-        log.warning("TMDb details failed for %s: %s", candidate.title, exc)
-    try:
-        videos = await _tmdb_get(api_key, f"/movie/{candidate.tmdb_id}/videos")
-        yt = [v for v in videos.get("results", [])
-              if v.get("site") == "YouTube" and v.get("type")]
-        # Prefer an official Trailer, then Teaser/Clip, then anything.
-        for kind in ("Trailer", "Teaser", "Clip", "Featurette"):
-            match = next((v for v in yt if v["type"] == kind), None)
-            if match:
-                info["trailer"] = f"https://www.youtube.com/watch?v={match['key']}"
-                break
-        if not info["trailer"] and yt:
-            info["trailer"] = f"https://www.youtube.com/watch?v={yt[0]['key']}"
-    except MovieError as exc:
-        log.warning("TMDb videos failed for %s: %s", candidate.title, exc)
+    if isinstance(videos_res, Exception):
+        log.warning("TMDb videos failed for %s: %s", candidate.title, videos_res)
+        return info
+    videos = videos_res
+    yt = [v for v in videos.get("results", [])
+          if v.get("site") == "YouTube" and v.get("type")]
+    # Prefer an official Trailer, then Teaser/Clip, then anything.
+    for kind in ("Trailer", "Teaser", "Clip", "Featurette"):
+        match = next((v for v in yt if v["type"] == kind), None)
+        if match:
+            info["trailer"] = f"https://www.youtube.com/watch?v={match['key']}"
+            break
+    if not info["trailer"] and yt:
+        info["trailer"] = f"https://www.youtube.com/watch?v={yt[0]['key']}"
     return info
 
 
