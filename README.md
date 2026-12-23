@@ -6,13 +6,14 @@ A free, open-source Discord bot that does two things:
   from the Epic Games Store. Every time a new one drops, it posts a polished
   update — game image, title, claim window, and a link straight to the store page.
 - **Music streaming** — plays music from **song searches** (e.g.
-  `/play drake headlines`), **YouTube links** (videos or playlists), or
+  `/play drake headlines`), **YouTube links** (videos or playlists),
   **Spotify links** (tracks, albums, playlists, `spotify.link` short links, and
-  `spotify:` URIs, matched accurately on YouTube) in a voice channel.
+  `spotify:` URIs, matched accurately on YouTube), or **live internet radio**
+  (`/radio`, `/radio_search`) in a voice channel.
 
 - 100% free to use and build
 - No API keys, no paid services — Epic's public store API, YouTube via yt-dlp,
-  and Spotify's public embed/OpenGraph/oEmbed endpoints
+  Spotify's public embed/OpenGraph/oEmbed endpoints, and the Radio Browser directory
 - Automatic announcements + slash commands for lookups and playback
 
 ## Features
@@ -27,6 +28,8 @@ A free, open-source Discord bot that does two things:
 ### Music
 
 - **`/play <query>`** — search by song name (e.g. `/play drake headlines`), or queue and play a YouTube video/playlist or a Spotify track, album, or playlist
+- **`/radio <query> [country]`** — search and immediately play a live internet radio station (with a dropdown to switch to other matches)
+- **`/radio_search <query> [country]`** — browse up to 10 matching live radio stations and pick one from an interactive dropdown menu
 - **Queue playback** — tracks play in order, with a "Now playing" embed (art, requester, duration)
 - **Playback controls** — `/pause`, `/resume`, `/skip` (anyone can skip at any time, even while loading), `/stop`, `/queue`
 - **Spotify → YouTube matching** — Spotify doesn't allow bots to stream its own DRM-protected
@@ -138,6 +141,8 @@ specific channel, in Discord run:
 | Command                  | What it does                                              |
 | ------------------------ | --------------------------------------------------------- |
 | `/play <query>`          | Play a song by name (e.g. `drake headlines`), YouTube video/playlist, or Spotify link |
+| `/radio <query> [country]` | Search and play a live radio station (optional country filter like `UK`, `US`) |
+| `/radio_search <query> [country]` | Browse live radio stations and pick one from a dropdown menu |
 | `/queue`                 | Show the current track and what's up next                 |
 | `/pause` / `/resume`     | Pause / resume playback                                   |
 | `/skip`                  | Skip the current track (anyone can skip anytime, even while loading) |
@@ -160,6 +165,13 @@ specific channel, in Discord run:
   audio/channel signals to pick the right video. Album and playlist tracks are
   matched lazily as each song comes up in the queue (Spotify embeds expose up
   to 100 tracks per album/playlist).
+- **Live radio stations (`/radio`, `/radio_search`)** — searches the free,
+  open-source [Radio Browser](https://www.radio-browser.info/) directory (no
+  API key required) by station name and, when few name matches are found, by
+  genre/tag. Audio streams directly into `ffmpeg` with automatic reconnection
+  (no temporary files on disk). Tuning into another station while radio is
+  already playing switches immediately; queueing a song while live radio is on
+  adds it to the queue so you can `/skip` when ready.
 - Each server has its own independent queue; the "Now playing" messages are
   posted in the channel where you used `/play`.
 
@@ -244,3 +256,4 @@ manually.
   and [yt-dlp](https://github.com/yt-dlp/yt-dlp).
 - Free game data is retrieved from Epic Games' public store API.
 - Spotify metadata is retrieved from Spotify's public embed, OpenGraph, and oEmbed endpoints.
+- Live radio station search is powered by the [Radio Browser](https://www.radio-browser.info/) API.

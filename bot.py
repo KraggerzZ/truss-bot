@@ -31,6 +31,11 @@ import yt_dlp
 from discord import app_commands
 from dotenv import load_dotenv
 
+from radio import (
+    RadioError,
+    RadioStation,
+    search_radio_stations,
+)
 from spotify import (
     SpotifyError,
     SpotifyTrackMeta,
@@ -91,6 +96,11 @@ FFMPEG_PATH = (
     or next((p for p in ("/usr/bin/ffmpeg", "/usr/local/bin/ffmpeg",
                          "/opt/homebrew/bin/ffmpeg") if os.path.exists(p)), None)
     or shutil.which("ffmpeg")
+)
+
+# Reconnect flags for live internet radio streams played directly by ffmpeg.
+FFMPEG_STREAM_BEFORE_OPTS = (
+    "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5 -nostdin"
 )
 
 # Cap how many videos we pull from a YouTube playlist in one go.
@@ -277,12 +287,14 @@ class Track:
     the local audio file yt-dlp downloaded for it."""
     url: str | None                 # YouTube watch URL (None until matched for Spotify playlists)
     title: str
-    source: str                     # "YouTube" or "Spotify"
+    source: str                     # "YouTube", "YouTube Search", "Spotify", or "Radio"
     duration: int | None = None
     requester: str = ""
     thumbnail: str | None = None
     filepath: str | None = None     # local audio file, downloaded right before playback
     spotify_meta: SpotifyTrackMeta | None = None
+    is_stream: bool = False         # True for live internet radio streams (no local download)
+    radio_station: RadioStation | None = None
 
 
 def _fmt_duration(seconds):
@@ -521,6 +533,30 @@ class GuildMusic:
 
 def build_now_playing_embed(track):
     """Build the 'now playing' embed posted when a track starts."""
+    if track.source == "Radio" and track.radio_station:
+        st = track.radio_station
+        link = st.homepage or track.url
+        desc_parts = (
+            [f"[\U0001f310 Station Website]({st.homepage})"]
+            if st.homepage
+            else ["\U0001f4fb Live internet radio stream"]
+        )
+        if st.subtitle:
+            desc_parts.append(st.subtitle)
+        embed = discord.Embed(
+            title=track.title[:256],
+            url=link,
+            color=COLOR_MUSIC,
+            description="\n".join(desc_parts),
+        )
+        embed.add_field(name="\U0001f3b5 Requested by", value=track.requester or "Unknown", inline=True)
+        embed.add_field(name="\u23f1\ufe0f Duration", value="\U0001f534 Live", inline=True)
+        embed.add_field(name="\U0001f50e Source", value="Live Radio", inline=True)
+        if track.thumbnail:
+            embed.set_thumbnail(url=track.thumbnail)
+        embed.set_footer(text="Radio \u00b7 streamed live via ffmpeg")
+        return embed
+
     if track.source == "Spotify" and track.spotify_meta:
         description = (
             f"[\u25b6\ufe0f Watch on YouTube]({track.url}) \u00b7 "
@@ -535,13 +571,101 @@ def build_now_playing_embed(track):
         description=description,
     )
     label = "Spotify link \u2192 YouTube match" if track.source == "Spotify" else track.source
+    dur_label = "\U0001f534 Live" if track.is_stream else _fmt_duration(track.duration)
     embed.add_field(name="\U0001f3b5 Requested by", value=track.requester or "Unknown", inline=True)
-    embed.add_field(name="\u23f1\ufe0f Duration", value=_fmt_duration(track.duration), inline=True)
+    embed.add_field(name="\u23f1\ufe0f Duration", value=dur_label, inline=True)
     embed.add_field(name="\U0001f50e Source", value=label, inline=True)
     if track.thumbnail:
         embed.set_thumbnail(url=track.thumbnail)
     embed.set_footer(text="Music \u00b7 streamed via yt-dlp + ffmpeg")
     return embed
+
+
+def build_radio_search_embed(query: str, stations: list[RadioStation], country: str | None = None):
+    """Build an embed listing matching live radio stations."""
+    lines = []
+    for idx, st in enumerate(stations[:10], 1):
+        name = f"[{st.name}]({st.homepage})" if st.homepage else f"**{st.name}**"
+        meta = f"\n\u2003{st.subtitle}" if st.subtitle else ""
+        lines.append(f"`{idx}.` {name}{meta}")
+    title = f"\U0001f4fb Radio search: {query}"
+    if country:
+        title += f" ({country.strip()})"
+    embed = discord.Embed(
+        title=title[:256],
+        color=COLOR_MUSIC,
+        description="\n".join(lines)[:4000],
+    )
+    embed.set_footer(text="Select a station below to tune in \u00b7 powered by Radio Browser")
+    return embed
+
+
+class RadioPickerView(discord.ui.View):
+    """Interactive dropdown menu for tuning into a radio station."""
+
+    def __init__(
+        self,
+        stations: list[RadioStation],
+        placeholder: str = "Pick a radio station to play...",
+        timeout: float = 180.0,
+    ):
+        super().__init__(timeout=timeout)
+        self.stations = stations[:10]
+        options = [
+            discord.SelectOption(
+                label=f"{idx}. {st.name}"[:100],
+                value=str(idx - 1),
+                description=st.subtitle[:100] if st.subtitle else None,
+            )
+            for idx, st in enumerate(self.stations, 1)
+        ]
+        select = discord.ui.Select(
+            placeholder=placeholder[:150],
+            min_values=1,
+            max_values=1,
+            options=options,
+        )
+        select.callback = self._on_select
+        self.add_item(select)
+
+    async def _on_select(self, interaction: discord.Interaction):
+        try:
+            await interaction.response.defer()
+            if interaction.guild is None:
+                raise MusicError("Music commands only work inside a server.")
+            idx = int(interaction.data["values"][0])
+            station = self.stations[idx]
+            status, track = await bot._enqueue_radio_station(interaction, station)
+            if status == "failed":
+                await interaction.followup.send(
+                    f"\u26a0\ufe0f Couldn't connect to **{track.title}**.",
+                    ephemeral=True,
+                )
+            elif status == "switched":
+                await interaction.followup.send(
+                    f"\U0001f4fb **{interaction.user.display_name}** switched to **{track.title}**."
+                )
+            elif status == "playing":
+                await interaction.followup.send(
+                    f"\U0001f4fb Tuned in to **{track.title}**."
+                )
+            else:
+                await interaction.followup.send(
+                    f"\U0001f4fb Queued **{track.title}** _(use `/skip` to tune in now)_."
+                )
+        except MusicError as exc:
+            msg = f"\u26a0\ufe0f {exc}"
+            if interaction.response.is_done():
+                await interaction.followup.send(msg, ephemeral=True)
+            else:
+                await interaction.response.send_message(msg, ephemeral=True)
+        except Exception as exc:
+            log.error("radio select failed: %s", exc, exc_info=True)
+            msg = "\u26a0\ufe0f Something went wrong tuning in \u2014 check the bot's console."
+            if interaction.response.is_done():
+                await interaction.followup.send(msg, ephemeral=True)
+            else:
+                await interaction.response.send_message(msg, ephemeral=True)
 
 # ---------------------------------------------------------------------------
 # Bot
@@ -769,6 +893,49 @@ class EpicBot(discord.Client):
                     gm.loading_track = track
                     gm.skip_loading = False
 
+                if track.is_stream:
+                    async with gm.lock:
+                        if gm.skip_loading:
+                            gm.skip_loading = False
+                            gm.loading_track = None
+                            continue
+                        vc = gm.guild.voice_client
+                        if vc is None or not vc.is_connected():
+                            gm.queue.clear()
+                            gm.current = None
+                            gm.loading_track = None
+                            return
+                        gm.current = track
+                        gm.loading_track = None
+                        audio = discord.FFmpegPCMAudio(
+                            track.url,
+                            executable=FFMPEG_PATH or "ffmpeg",
+                            before_options=FFMPEG_STREAM_BEFORE_OPTS,
+                            options="-vn",
+                        )
+                        try:
+                            vc.play(audio, after=self._after_cb(gm))
+                        except Exception as exc:
+                            log.error(
+                                "Failed to start radio stream %s in %s: %s",
+                                track.title,
+                                gm.guild.name,
+                                exc,
+                            )
+                            gm.current = None
+                            started = False
+                        else:
+                            started = True
+
+                    if not started:
+                        await self._post(
+                            gm,
+                            content=f"\u26a0\ufe0f Couldn't connect to **{track.title}** \u2014 skipping.",
+                        )
+                        continue
+                    await self._post(gm, embed=build_now_playing_embed(track))
+                    return
+
                 if not track.url and track.spotify_meta is not None:
                     try:
                         yt_url, yt_dur, _ = await _match_spotify_track_on_youtube(track.spotify_meta)
@@ -862,6 +1029,54 @@ class EpicBot(discord.Client):
                 gm.loading = False
                 gm.loading_track = None
                 gm.skip_loading = False
+
+    async def _enqueue_radio_station(self, interaction, station: RadioStation):
+        """Join voice and tune into (or queue) a live radio station."""
+        guild = interaction.guild
+        if guild is None:
+            raise MusicError("Music commands only work inside a server.")
+        gm = self._guild_music(guild)
+        await self._ensure_voice(interaction)
+        track = Track(
+            url=station.stream_url,
+            title=station.name,
+            source="Radio",
+            duration=None,
+            requester=interaction.user.display_name,
+            thumbnail=station.favicon,
+            is_stream=True,
+            radio_station=station,
+        )
+        idle = False
+        async with gm.lock:
+            gm.channel = interaction.channel
+            vc = guild.voice_client
+            playing = vc is not None and (vc.is_playing() or vc.is_paused())
+            switching_radio = bool(playing and gm.current and gm.current.is_stream)
+            switching_loading_radio = bool(
+                gm.loading and gm.loading_track and gm.loading_track.is_stream
+            )
+            idle = not playing and not gm.loading
+            if switching_radio:
+                gm.queue.appendleft(track)
+                vc.stop()
+                status = "switched"
+            elif switching_loading_radio:
+                gm.queue.appendleft(track)
+                gm.skip_loading = True
+                status = "switched"
+            else:
+                gm.queue.append(track)
+                if idle:
+                    gm.loading = True
+                    status = "playing"
+                else:
+                    status = "queued"
+        if idle:
+            await self._play_next(gm)
+            if gm.current is None:
+                return "failed", track
+        return status, track
 
     async def _stop_music(self, gm):
         """Stop playback, clear the queue, and leave the voice channel."""
@@ -1002,6 +1217,8 @@ async def cmd_play(interaction, query: str):
                 return
             verb = "Playing" if idle else "Queued"
             extra = " _(Spotify link \u2192 YouTube match)_" if first.source == "Spotify" else ""
+            if not idle and gm.current and gm.current.is_stream:
+                extra += " _(live radio is playing \u2014 use /skip to switch now)_"
             dur = f" \u00b7 {_fmt_duration(first.duration)}" if first.duration else ""
             await interaction.followup.send(f"\u25b6\ufe0f {verb}: **{first.title}**{extra}{dur}")
         else:
@@ -1023,6 +1240,89 @@ async def cmd_play(interaction, query: str):
             await interaction.response.send_message(message, ephemeral=True)
     except Exception as exc:
         log.error("play command failed: %s", exc, exc_info=True)
+        message = "\u26a0\ufe0f Something went wrong \u2014 check the bot's console for details."
+        if interaction.response.is_done():
+            await interaction.followup.send(message, ephemeral=True)
+        else:
+            await interaction.response.send_message(message, ephemeral=True)
+
+
+@bot.tree.command(name="radio", description="Search for a live radio station and play it in your voice channel.")
+@app_commands.describe(
+    query="Station name or genre (e.g. bbc radio 1, lofi, jazz)",
+    country="Optional country name or 2-letter code (e.g. UK, US, DE)",
+)
+async def cmd_radio(interaction, query: str, country: str | None = None):
+    try:
+        if interaction.guild is None:
+            raise MusicError("Music commands only work inside a server.")
+        await interaction.response.defer()
+        await bot._ensure_voice(interaction)
+        stations = await search_radio_stations(query, USER_AGENT, country=country, limit=6)
+        if not stations:
+            raise MusicError(f"No live radio stations found for '{query}'.")
+        status, track = await bot._enqueue_radio_station(interaction, stations[0])
+        if status == "failed":
+            await interaction.followup.send(
+                f"\u26a0\ufe0f Couldn't connect to **{track.title}**.",
+                ephemeral=True,
+            )
+            return
+        if status == "switched":
+            msg = f"\U0001f4fb Switched to **{track.title}**."
+        elif status == "playing":
+            msg = f"\U0001f4fb Tuned in to **{track.title}**."
+        else:
+            msg = f"\U0001f4fb Queued **{track.title}** _(use `/skip` to tune in now)_."
+        if len(stations) > 1:
+            view = RadioPickerView(
+                stations,
+                placeholder="Switch to another matching station...",
+            )
+            await interaction.followup.send(msg, view=view)
+        else:
+            await interaction.followup.send(msg)
+    except (MusicError, RadioError) as exc:
+        message = f"\u26a0\ufe0f {exc}"
+        if interaction.response.is_done():
+            await interaction.followup.send(message, ephemeral=True)
+        else:
+            await interaction.response.send_message(message, ephemeral=True)
+    except Exception as exc:
+        log.error("radio command failed: %s", exc, exc_info=True)
+        message = "\u26a0\ufe0f Something went wrong \u2014 check the bot's console for details."
+        if interaction.response.is_done():
+            await interaction.followup.send(message, ephemeral=True)
+        else:
+            await interaction.response.send_message(message, ephemeral=True)
+
+
+@bot.tree.command(name="radio_search", description="Search live radio stations and pick one from a menu to play.")
+@app_commands.describe(
+    query="Station name or genre (e.g. lofi, rock, bbc, jazz)",
+    country="Optional country name or 2-letter code (e.g. UK, US, DE)",
+)
+async def cmd_radio_search(interaction, query: str, country: str | None = None):
+    try:
+        await interaction.response.defer()
+        stations = await search_radio_stations(query, USER_AGENT, country=country, limit=10)
+        if not stations:
+            await interaction.followup.send(
+                f"\u26a0\ufe0f No live radio stations found for '{query}'.",
+                ephemeral=True,
+            )
+            return
+        embed = build_radio_search_embed(query, stations, country=country)
+        view = RadioPickerView(stations)
+        await interaction.followup.send(embed=embed, view=view)
+    except RadioError as exc:
+        message = f"\u26a0\ufe0f {exc}"
+        if interaction.response.is_done():
+            await interaction.followup.send(message, ephemeral=True)
+        else:
+            await interaction.response.send_message(message, ephemeral=True)
+    except Exception as exc:
+        log.error("radio_search command failed: %s", exc, exc_info=True)
         message = "\u26a0\ufe0f Something went wrong \u2014 check the bot's console for details."
         if interaction.response.is_done():
             await interaction.followup.send(message, ephemeral=True)
@@ -1106,17 +1406,27 @@ async def cmd_queue(interaction):
     lines = []
     if gm.current:
         t = gm.current
-        link = t.url or (t.spotify_meta.spotify_url if t.spotify_meta else None)
+        link = (
+            (t.radio_station.homepage if t.radio_station and t.radio_station.homepage else None)
+            or t.url
+            or (t.spotify_meta.spotify_url if t.spotify_meta else None)
+        )
         label = f"[{t.title}]({link})" if link else t.title
+        dur = "\U0001f534 Live" if t.is_stream else _fmt_duration(t.duration)
         lines.append(
-            f"**Now playing:** {label} \u00b7 {_fmt_duration(t.duration)}"
+            f"**Now playing:** {label} \u00b7 {dur}"
             f" \u00b7 requested by {t.requester}"
         )
     if gm.queue:
         for i, t in enumerate(list(gm.queue)[:10], 1):
-            link = t.url or (t.spotify_meta.spotify_url if t.spotify_meta else None)
+            link = (
+                (t.radio_station.homepage if t.radio_station and t.radio_station.homepage else None)
+                or t.url
+                or (t.spotify_meta.spotify_url if t.spotify_meta else None)
+            )
             label = f"[{t.title}]({link})" if link else t.title
-            lines.append(f"`{i}.` {label} \u00b7 {_fmt_duration(t.duration)}")
+            dur = "\U0001f534 Live" if t.is_stream else _fmt_duration(t.duration)
+            lines.append(f"`{i}.` {label} \u00b7 {dur}")
         if len(gm.queue) > 10:
             lines.append(f"\u2026 and {len(gm.queue) - 10} more.")
     elif not gm.current:
@@ -1143,6 +1453,8 @@ async def cmd_help(interaction):
             "\u2022 **/set_channel** \u2014 set where I post announcements (admin)\n\n"
             "**Music**\n"
             "\u2022 **/play** \u2014 search by song name (e.g. `/play drake headlines`), or paste a YouTube/Spotify link\n"
+            "\u2022 **/radio** \u2014 search and play a live radio station (optional `country` filter)\n"
+            "\u2022 **/radio_search** \u2014 browse live radio stations and pick one from a menu\n"
             "\u2022 **/queue** \u2014 what's playing and what's up next\n"
             "\u2022 **/pause**, **/resume**, **/skip**, **/stop** \u2014 playback controls (anyone can `/skip` anytime)\n\n"
             "Spotify links play the YouTube match (Spotify doesn't allow bots to stream "
