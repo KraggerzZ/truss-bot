@@ -1277,7 +1277,14 @@ class EpicBot(discord.Client):
             except Exception:
                 pass
         # Sends to different guilds are independent: post concurrently.
-        await asyncio.gather(*(self._announce_to(guild, embeds) for guild in self.guilds))
+        # return_exceptions=True so one guild's failure cannot abort the
+        # other sends or the state save below.
+        await asyncio.gather(
+            *(self._announce_to(guild, embeds) for guild in self.guilds),
+            return_exceptions=True,
+        )
+        config["last_announced"] = ids
+        save_config(config)
 
     async def _announce_to(self, guild, embeds):
         channel = self._announcement_channel_for(guild)
@@ -1288,9 +1295,6 @@ class EpicBot(discord.Client):
             log.info("Announced free game(s) in %s (%s)", guild.name, channel.name)
         except Exception as exc:
             log.error("Failed to send announcement in %s: %s", guild.name, exc)
-
-        config["last_announced"] = ids
-        save_config(config)
 
     # -- Music helpers -------------------------------------------------------
     def _guild_music(self, guild):
