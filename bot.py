@@ -1,15 +1,19 @@
 #!/usr/bin/env python3
 """
-Epic Games Free Game Bot + Music
---------------------------------
+Epic Games Free Game Bot + Music + Movie Night + Game Night + Torrents
+-----------------------------------------------------------------------
 A Discord bot that keeps you posted on the latest free games from the
-Epic Games Store, and doubles as a music bot: stream tracks from YouTube
-links or Spotify links (tracks, albums, and playlists, matched on YouTube)
-straight into a voice channel.
+Epic Games Store, doubles as a music bot (YouTube/Spotify links streamed
+into a voice channel), runs movie-night votes (TMDb candidates, button
+vote, scheduled watch party), runs game-night votes: pick co-op, party,
+surprise, or free browser games, vote with buttons, and schedule the
+winning game as a Discord Scheduled Event, and finds safe magnet links
+for torrented games (/torrent, The Pirate Bay via apibay.org).
 
-100% free & open source. Uses only Epic's public, unauthenticated store
-API and public YouTube/Spotify endpoints -- no API keys, no paid services.
-Music playback requires ffmpeg and the bot process running.
+100% free & open source. Uses Epic's public unauthenticated store API,
+public YouTube/Spotify endpoints, TMDb's free API tier (TMDB_API_KEY in
+.env) and RAWG's free API tier (RAWG_API_KEY in .env; game night's
+browser mode works without any key). Music playback requires ffmpeg.
 """
 
 import argparse
@@ -19,10 +23,13 @@ import logging
 import os
 import re
 import shutil
+import subprocess
+import sys
+import time
 import uuid
 from collections import deque
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import aiohttp
@@ -31,6 +38,38 @@ import yt_dlp
 from discord import app_commands
 from dotenv import load_dotenv
 
+from game_night import (
+    GAME_GENRES,
+    GAME_MODES,
+    GameError,
+    GameVote,
+    GameVoteView,
+    GameWinnerView,
+    build_vote_embed as build_game_vote_embed,
+    build_winner_embed as build_game_winner_embed,
+    compute_winner as compute_game_winner,
+    fetch_candidates as fetch_game_candidates,
+    fetch_extras as fetch_game_extras,
+)
+from game_torrents import (
+    TorrentError,
+    build_result_embed as build_torrent_embed,
+    fetch_torrents,
+)
+from movie_night import (
+    DEFAULT_VOTE_HOURS,
+    GENRES,
+    MovieError,
+    MovieVote,
+    VoteView,
+    WinnerView,
+    _ts,
+    build_vote_embed,
+    build_winner_embed,
+    compute_winner,
+    fetch_candidates,
+    fetch_extras,
+)
 from radio import (
     RadioError,
     RadioStation,
@@ -60,6 +99,15 @@ log = logging.getLogger("EpicBot")
 # Configuration
 # ---------------------------------------------------------------------------
 TOKEN = os.getenv("DISCORD_TOKEN")
+
+# Free TMDb API key for movie-night candidates. Get one at
+# https://www.themoviedb.org/settings/api (Developer role, instant).
+TMDB_API_KEY = os.getenv("TMDB_API_KEY")
+
+# Free RAWG API key for game-night candidates (coop/party/surprise modes).
+# Get one at https://rawg.io/apidocs (instant, free, non-commercial).
+# Game night's browser mode works without any key.
+RAWG_API_KEY = os.getenv("RAWG_API_KEY")
 
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_FILE = BASE_DIR / "bot_config.json"
@@ -106,11 +154,50 @@ FFMPEG_STREAM_BEFORE_OPTS = (
 # Cap how many videos we pull from a YouTube playlist in one go.
 MAX_PLAYLIST_ITEMS = 100
 
-# Where downloaded track audio is cached (files are deleted as tracks finish).
+# Where downloaded track audio is cached. Files are kept across restarts
+# (keyed by YouTube video id) so replays and prefetch hits skip the
+# ~2-8s yt-dlp extraction entirely; see _yt_download_sync.
 AUDIO_CACHE_DIR = BASE_DIR / "audio_cache"
 
-YDL_OPTS = {"quiet": True, "no_warnings": True, "noplaylist": True}
+# Audio format to request from yt-dlp: prefer the lowest-bitrate
+# audio-only stream (<=128k, ~2MB per 3min song) so transfer is as
+# short as possible on a slow VM link; fall back to <=160k, then any
+# audio-only stream. (Previously "bestaudio/best" picked ~135k-320k
+# streams, doubling transfer time on the first play.)
+YDL_FORMAT = "bestaudio[abr<=128]/bestaudio[abr<=160]/bestaudio/best"
+
+# Cap on the persistent audio cache, in bytes. Oldest files are evicted
+# (LRU by mtime) once the cache grows past this. Override with
+# AUDIO_CACHE_MAX_BYTES in .env.
+try:
+    AUDIO_CACHE_MAX_BYTES = int(os.getenv("AUDIO_CACHE_MAX_BYTES", str(2 * 1024**3)))
+except ValueError:
+    AUDIO_CACHE_MAX_BYTES = 2 * 1024**3
+
+# How many seconds to give a streaming yt-dlp pipe to prove itself
+# (still running after this grace) before falling back to a file
+# download. Healthy extractions take 2-8s, so a process that exits
+# within this window has failed (dead video / format error).
+STREAM_GRACE_SECONDS = 3.0
+
+# Files in the audio cache are named "<video_id>.<ext>" (plus a
+# "<video_id>.json" sidecar with title/duration). Anything else in the
+# directory (partial downloads, old uuid-named files) is disposable.
+CACHE_FILE_RE = re.compile(r"^([A-Za-z0-9_-]{11})\.(webm|m4a|mp3|ogg|opus|flac)$")
+
 YDL_FLAT_OPTS = {"quiet": True, "no_warnings": True, "extract_flat": True}
+
+# How long (seconds) to stay in the voice channel after the queue empties,
+# before disconnecting. 0 = leave immediately. Override with VOICE_LINGER_SECONDS.
+VOICE_LINGER_SECONDS = int(os.getenv("VOICE_LINGER_SECONDS", "300"))
+
+# How many upcoming tracks the prefetch worker keeps downloaded at most,
+# so a huge playlist doesn't fill the disk before it's played. With
+# ~2MB tracks the persistent cache makes a deeper look-ahead cheap.
+try:
+    MAX_PREFETCH_AHEAD = int(os.getenv("MAX_PREFETCH_AHEAD", "4"))
+except ValueError:
+    MAX_PREFETCH_AHEAD = 4
 
 
 def load_config():
@@ -138,7 +225,10 @@ config = load_config()
 # ---------------------------------------------------------------------------
 async def fetch_free_games():
     """Fetch the raw free-games feed from the Epic Games Store API."""
-    async with aiohttp.ClientSession() as session:
+    # Generous bound so a hung connection can't stall /free, /next, or the
+    # hourly check forever; callers already turn failures into a retry hint.
+    timeout = aiohttp.ClientTimeout(total=30)
+    async with aiohttp.ClientSession(timeout=timeout) as session:
         async with session.get(
             API_URL, params=API_PARAMS, headers={"User-Agent": USER_AGENT}
         ) as resp:
@@ -226,8 +316,21 @@ def parse_free_games(elements):
     return current, upcoming
 
 
+# Short-lived cache for get_free_games(): /free and /next (and a rapid
+# second hourly check) otherwise re-fetch the same feed. Free games rotate
+# weekly, so 5 minutes of staleness is invisible to users but saves a
+# network round-trip on repeat lookups. Failures are never cached.
+FREE_GAMES_CACHE_TTL = 300
+_free_games_cache: tuple[float, tuple, tuple] | None = None
+
+
 async def get_free_games():
     """Return (current_free_games, upcoming_free_games)."""
+    global _free_games_cache
+    if _free_games_cache is not None:
+        fetched_at, current, upcoming = _free_games_cache
+        if time.monotonic() - fetched_at < FREE_GAMES_CACHE_TTL:
+            return current, upcoming
     data = await fetch_free_games()
     elements = (
         data.get("data", {})
@@ -235,7 +338,9 @@ async def get_free_games():
         .get("searchStore", {})
         .get("elements", [])
     )
-    return parse_free_games(elements)
+    parsed = parse_free_games(elements)
+    _free_games_cache = (time.monotonic(), parsed[0], parsed[1])
+    return parsed
 
 # ---------------------------------------------------------------------------
 # Embeds
@@ -291,8 +396,11 @@ class Track:
     duration: int | None = None
     requester: str = ""
     thumbnail: str | None = None
-    filepath: str | None = None     # local audio file, downloaded right before playback
+    filepath: str | None = None     # local audio file (prefetched before playback)
     spotify_meta: SpotifyTrackMeta | None = None
+    dl_future: asyncio.Future | None = None  # resolved when a prefetch download finishes
+    dl_failed: bool = False                  # True once a download attempt has failed
+    stream_proc: subprocess.Popen | None = None  # yt-dlp pipe process (streaming plays only)
     is_stream: bool = False         # True for live internet radio streams (no local download)
     radio_station: RadioStation | None = None
 
@@ -339,6 +447,135 @@ async def _match_spotify_track_on_youtube(meta: SpotifyTrackMeta):
     if last_exc is not None:
         raise MusicError(f"Couldn't search YouTube for '{meta.display_title}': {last_exc}") from last_exc
     raise MusicError(f"Couldn't find a matching YouTube video for '{meta.display_title}'.")
+
+
+def _is_youtube_url(url: str) -> bool:
+    """True for youtube.com / youtu.be links (used to label the source)."""
+    host = re.sub(r"^https?://", "", url, flags=re.I).split("/", 1)[0].lower()
+    return host == "youtu.be" or host.endswith("youtube.com")
+
+
+def _video_id_from_url(url: str) -> str | None:
+    """Extract the YouTube video id from a watch / short / embed / live URL."""
+    if not url:
+        return None
+    m = re.search(r"(?:v=|youtu\.be/|/shorts/|/embed/|/live/|/v/)([A-Za-z0-9_-]{11})", url)
+    return m.group(1) if m else None
+
+
+def _is_cache_file(path) -> bool:
+    """True if `path` names a persistent-cache audio file (kept across plays)."""
+    return bool(path) and bool(CACHE_FILE_RE.match(os.path.basename(str(path))))
+
+
+def _cache_lookup(track):
+    """Return a cached audio file for `track`'s video id, or None.
+
+    Cache hits skip yt-dlp extraction entirely, so a replay starts in
+    well under a second. Metadata (title/duration) is restored from
+    the sidecar written when the file was first downloaded.
+    """
+    vid = _video_id_from_url(track.url or "")
+    if not vid or not AUDIO_CACHE_DIR.exists():
+        return None
+    try:
+        # One stat per matching entry (scandir + cached stat), newest first:
+        # same selection as before, without re-statting every candidate.
+        with os.scandir(AUDIO_CACHE_DIR) as entries:
+            best = None
+            for entry in entries:
+                if not entry.name.startswith(f"{vid}.") or entry.name.endswith((".part", ".ytdl", ".json")):
+                    continue
+                try:
+                    if not entry.is_file():
+                        continue
+                    st = entry.stat()
+                except OSError:
+                    continue
+                if st.st_size > 0 and (best is None or st.st_mtime > best[0]):
+                    best = (st.st_mtime, entry.path)
+        if best is None:
+            return None
+        path = best[1]
+    except OSError:
+        return None
+    sidecar = AUDIO_CACHE_DIR / f"{vid}.json"
+    try:
+        if sidecar.exists():
+            meta = json.loads(sidecar.read_text())
+            if not track.title and meta.get("title"):
+                track.title = meta["title"]
+            if not track.duration and meta.get("duration"):
+                track.duration = meta["duration"]
+    except Exception:
+        pass
+    log.info("Audio cache hit for %s (%s)", vid, os.path.basename(path))
+    return path
+
+
+def _write_cache_sidecar(path, info):
+    """Record title/duration next to a freshly downloaded cache file."""
+    try:
+        if Path(path).parent != AUDIO_CACHE_DIR.resolve() and \
+                not str(path).startswith(str(AUDIO_CACHE_DIR)):
+            return  # only cache files get sidecars
+        m = CACHE_FILE_RE.match(os.path.basename(str(path)))
+        if not m:
+            return
+        AUDIO_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        (AUDIO_CACHE_DIR / f"{m.group(1)}.json").write_text(json.dumps({
+            "title": info.get("title") or "",
+            "duration": info.get("duration"),
+        }))
+    except Exception:
+        pass
+
+
+def _evict_audio_cache(protect=None):
+    """Drop the oldest cache files until under AUDIO_CACHE_MAX_BYTES.
+
+    Files touched in the last minute are kept: they are the track
+    currently playing or the prefetched next ones. `protect` (the file
+    just downloaded) is never evicted.
+    """
+    try:
+        files = [p for p in AUDIO_CACHE_DIR.iterdir()
+                 if p.is_file() and p.name.endswith((".webm", ".m4a", ".mp3", ".ogg", ".opus", ".flac"))]
+        total = sum(p.stat().st_size for p in files)
+        if total <= AUDIO_CACHE_MAX_BYTES:
+            return
+        now = time.time()
+        for p in sorted(files, key=lambda p: p.stat().st_mtime):
+            if total <= AUDIO_CACHE_MAX_BYTES:
+                break
+            if str(p) == str(protect) or now - p.stat().st_mtime < 60:
+                continue
+            try:
+                total -= p.stat().st_size
+                p.unlink()
+                sidecar = p.with_suffix(".json")
+                if sidecar.exists():
+                    sidecar.unlink()
+            except OSError:
+                pass
+    except OSError:
+        pass
+
+
+def _kill_stream_proc(track):
+    """Kill a track's yt-dlp pipe process, if any (idempotent)."""
+    proc = getattr(track, "stream_proc", None)
+    if proc is not None and proc.poll() is None:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+    if proc is not None:
+        try:
+            proc.wait(timeout=2)
+        except Exception:
+            pass
+    track.stream_proc = None
 
 
 async def _search_youtube_text(query: str):
@@ -390,12 +627,14 @@ async def resolve_track(query, requester):
 
         if kind == "track":
             meta = metas[0]
-            yt_url, yt_dur, _ = await _match_spotify_track_on_youtube(meta)
+            # The YouTube match is resolved lazily by the player / prefetch
+            # worker instead of here, so /play responds without waiting on
+            # a YouTube search.
             track = Track(
-                url=yt_url,
+                url=None,
                 title=meta.display_title,
                 source="Spotify",
-                duration=yt_dur,
+                duration=meta.duration_sec,
                 requester=requester,
                 thumbnail=meta.thumbnail,
                 spotify_meta=meta,
@@ -464,20 +703,31 @@ async def resolve_track(query, requester):
             note = f" (playlist truncated to the first {MAX_PLAYLIST_ITEMS} videos)"
         return tracks, note
 
-    # Single video / anything else yt-dlp supports.
-    try:
-        info = await _yt_extract(url, YDL_OPTS)
-    except Exception as exc:
-        raise MusicError(f"Couldn't load that link: {exc}") from exc
+    # Single video / anything else yt-dlp supports. Queue it straight away
+    # without a separate extraction pass: the download resolves title and
+    # duration and fetches the audio in one step, which shaves ~2s off
+    # time-to-playback for the most common kind of request.
     track = Track(
-        url=info.get("webpage_url") or url,
-        title=info.get("title") or "Untitled",
-        source="YouTube",
-        duration=info.get("duration"),
+        url=url,
+        title="",  # filled in from the video metadata at download time
+        source="YouTube" if _is_youtube_url(url) else "Web",
         requester=requester,
-        thumbnail=info.get("thumbnail"),
     )
     return [track], None
+
+
+def _is_unavailable_error(exc) -> bool:
+    """True when yt-dlp failed because the video itself is gone (deleted,
+    private, or region-locked) -- as opposed to a network/temporary error."""
+    msg = str(exc).lower()
+    return any(m in msg for m in (
+        "video unavailable",
+        "this video is not available",
+        "has been removed",
+        "is private",
+        "not available in your country",
+        "members-only",
+    ))
 
 
 def _yt_download_sync(track):
@@ -488,17 +738,53 @@ def _yt_download_sync(track):
     Forbidden), so handing the URL straight to ffmpeg fails. yt-dlp's
     downloader satisfies those requirements, so we download the audio and
     play the local file.
+
+    Files are named by video id in the persistent audio cache, so a
+    repeat play (or a prefetch that already ran) is a cache hit and
+    skips yt-dlp extraction entirely.
     """
+    cached = _cache_lookup(track)
+    if cached:
+        return cached
     AUDIO_CACHE_DIR.mkdir(parents=True, exist_ok=True)
     opts = {
         "quiet": True,
         "no_warnings": True,
         "noplaylist": True,
-        "format": "bestaudio/best",
-        "outtmpl": str(AUDIO_CACHE_DIR / f"{uuid.uuid4().hex[:8]}_%(id)s.%(ext)s"),
+        "format": YDL_FORMAT,
+        # Faster, more resilient downloads: parallel fragments plus bounded
+        # retries keep a flaky connection from truncating a track (which
+        # would make playback -- and the queue -- end early).
+        "concurrent_fragment_downloads": 8,
+        "retries": 3,
+        "fragment_retries": 3,
+        "socket_timeout": 10,
+        "force_ipv4": True,
+        # Deterministic name keyed by video id: enables the cache lookup
+        # above and lets yt-dlp reuse a completed file on retry.
+        "outtmpl": str(AUDIO_CACHE_DIR / "%(id)s.%(ext)s"),
     }
+    started = time.monotonic()
     with yt_dlp.YoutubeDL(opts) as ydl:
-        info = ydl.extract_info(track.url, download=True)
+        try:
+            info = ydl.extract_info(track.url, download=True)
+        except Exception as exc:
+            # Playlist entries sometimes point at videos that were deleted,
+            # made private, or region-locked since the playlist was made.
+            # Fall back to a YouTube search on the title so one dead entry
+            # doesn't drop a song from the queue.
+            if not (track.title and _is_unavailable_error(exc)):
+                raise
+            log.info(
+                "Video unavailable for '%s' \u2014 trying a YouTube search fallback.",
+                track.title,
+            )
+            try:
+                info = ydl.extract_info(f"ytsearch1:{track.title}", download=True)
+            except Exception:
+                raise exc
+            if info.get("webpage_url"):
+                track.url = info["webpage_url"]
         downloads = info.get("requested_downloads") or []
         path = downloads[0].get("filepath") if downloads else info.get("filepath")
         if not path:
@@ -509,12 +795,88 @@ def _yt_download_sync(track):
             track.duration = info["duration"]
         if not track.title and info.get("title"):
             track.title = info["title"]
+        _write_cache_sidecar(path, info)
+        _evict_audio_cache(protect=path)
+        log.info(
+            "Downloaded %s in %.1fs (%s)", track.title or track.url,
+            time.monotonic() - started, os.path.basename(path),
+        )
         return path
 
 
 async def download_track_audio(track):
     """Download a track's audio off the event loop."""
     return await asyncio.to_thread(_yt_download_sync, track)
+
+
+def _spawn_stream_proc(url: str) -> subprocess.Popen:
+    """Spawn a yt-dlp process streaming audio to stdout (for first-play).
+
+    Using the yt-dlp CLI (same version as the venv) means stdout is a
+    plain pipe ffmpeg can consume, and stderr stays separate -- the
+    Python API's outtmpl "-" would dump audio into this process's
+    stdout instead. Audio starts on the first fragment, so the full
+    file transfer no longer gates playback on a slow link.
+    """
+    return subprocess.Popen(
+        [sys.executable, "-m", "yt_dlp",
+         "--quiet", "--no-warnings", "--no-playlist",
+         "-f", YDL_FORMAT,
+         "--concurrent-fragments", "8",
+         "--retries", "3", "--fragment-retries", "3",
+         "--socket-timeout", "10", "--force-ipv4",
+         "-o", "-", url],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL,
+    )
+
+
+async def _stream_still_running(proc: subprocess.Popen) -> bool:
+    """True if `proc` is still running after STREAM_GRACE_SECONDS.
+
+    Healthy extractions take 2-8s, so a process that exits inside the
+    grace window has failed (dead video / bad format). Waiting here
+    costs nothing for a healthy stream: ffmpeg is not started yet,
+    and first audio is gated by yt-dlp's first fragment either way.
+    """
+    try:
+        await asyncio.to_thread(proc.wait, STREAM_GRACE_SECONDS)
+        return False  # exited (success or failure) -- fall back to download
+    except subprocess.TimeoutExpired:
+        return True
+    except Exception:
+        return proc.poll() is None
+
+
+async def _try_stream_track(track):
+    """Return a live yt-dlp pipe process for `track`, or None to use the file path.
+
+    Only for titled tracks with a direct URL: untitled single links
+    need a real download to learn their title, and Spotify tracks
+    must be matched to a YouTube URL first. Prefetched files always
+    win over streaming (they are already on disk).
+    """
+    if not track.url or not track.title or track.filepath:
+        return None
+    if track.dl_future is not None and not track.dl_future.done():
+        # Prefetch is already downloading this one -- reuse it.
+        return None
+    if _cache_lookup(track):
+        # Already downloaded -- the file path is faster than re-streaming.
+        return None
+    try:
+        proc = _spawn_stream_proc(track.url)
+    except Exception as exc:
+        log.warning("Could not spawn stream for %s: %s", track.title, exc)
+        return None
+    track.stream_proc = proc
+    if await _stream_still_running(proc):
+        log.info("Streaming %s (first fragment gates playback)", track.title)
+        return proc
+    # Exited within the grace window: likely a dead video or format
+    # error. Kill it and let the download path (with its title-search
+    # fallback) handle it.
+    _kill_stream_proc(track)
+    return None
 
 
 class GuildMusic:
@@ -527,6 +889,11 @@ class GuildMusic:
         self.channel = None          # text channel for "now playing" messages
         self.lock = asyncio.Lock()   # guards queue mutations
         self.loading: bool = False   # true while matching/downloading the next track
+        self.play_task: asyncio.Task | None = None    # background _play_next run
+        self.prefetch_task: asyncio.Task | None = None
+        self.prefetch_wake = asyncio.Event()  # set when new prefetch work arrives
+        self.linger_task: asyncio.Task | None = None
+        self.no_linger: bool = False  # True when an explicit /stop demands leaving now
         self.loading_track: Track | None = None
         self.skip_loading: bool = False
 
@@ -678,11 +1045,17 @@ class EpicBot(discord.Client):
         self.announcement_task = None
         self.once_mode = False
         self.music_guilds = {}
-        # Clear leftover audio files from previous runs (e.g. after a crash).
+        self.movie_votes = {}  # guild_id -> active MovieVote (in-memory)
+        self.game_votes = {}   # guild_id -> active GameVote (in-memory)
+        # Clean up partial / disposable leftovers from previous runs, but
+        # keep the persistent audio cache (files keyed by video id) so
+        # replays don't pay extraction again after a restart.
         try:
             if AUDIO_CACHE_DIR.exists():
                 for leftover in AUDIO_CACHE_DIR.iterdir():
                     try:
+                        if _is_cache_file(leftover) or leftover.name.endswith(".json"):
+                            continue
                         leftover.unlink()
                     except OSError:
                         pass
@@ -700,20 +1073,23 @@ class EpicBot(discord.Client):
         sync() returns the list Discord actually stored, so log the count.
         """
         targets = list(guilds) if guilds is not None else list(self.guilds)
-        for guild in targets:
-            try:
-                self.tree.copy_global_to(guild=guild)
-                synced = await self.tree.sync(guild=guild)
-                log.info("Synced %d commands for %s", len(synced), guild.name)
-            except Exception as exc:
-                log.warning("Failed to sync commands for %s: %s", guild.name, exc)
+        # Guilds are independent: sync them concurrently (copy_global_to is
+        # synchronous and runs before each await, so no shared-state race).
+        await asyncio.gather(*(self._sync_one(guild) for guild in targets))
+
+    async def _sync_one(self, guild):
+        try:
+            self.tree.copy_global_to(guild=guild)
+            synced = await self.tree.sync(guild=guild)
+            log.info("Synced %d commands for %s", len(synced), guild.name)
+        except Exception as exc:
+            log.warning("Failed to sync commands for %s: %s", guild.name, exc)
 
     async def on_ready(self):
         log.info("Logged in as %s (%s)", self.user, self.user.id)
-        # Sync slash commands for every guild we're in (instant availability).
-        await self._sync_commands()
-        # Do an initial check so the first free game is announced right away.
-        await self._check_and_announce()
+        # Syncing commands and the initial free-game check are independent:
+        # run them together so startup (and first announcement) is faster.
+        await asyncio.gather(self._sync_commands(), self._check_and_announce())
         # In once-mode we're done -- shut the client down and let the process exit.
         if self.once_mode:
             log.info("Once-mode complete; closing the client.")
@@ -771,27 +1147,31 @@ class EpicBot(discord.Client):
             save_config(config)
             return
 
-        for guild in self.guilds:
-            channel = self._announcement_channel_for(guild)
-            if not channel:
-                continue
-            embeds = [build_free_game_embed(g) for g in current]
-            # Add a "next up" note to the first embed if available.
-            if upcoming and embeds:
-                nxt = upcoming[0]
-                try:
-                    embeds[0].add_field(
-                        name="\u23f3 Next up",
-                        value=f"{nxt['title']} \u00b7 {_format_window(nxt['start'], nxt['end'])}",
-                        inline=False,
-                    )
-                except Exception:
-                    pass
+        # Build the embeds once and reuse them across guilds (Discord
+        # serializes them per send, so no per-guild rebuild is needed).
+        embeds = [build_free_game_embed(g) for g in current]
+        if upcoming and embeds:
+            nxt = upcoming[0]
             try:
-                await channel.send(embeds=embeds)
-                log.info("Announced free game(s) in %s (%s)", guild.name, channel.name)
-            except Exception as exc:
-                log.error("Failed to send announcement in %s: %s", guild.name, exc)
+                embeds[0].add_field(
+                    name="\u23f3 Next up",
+                    value=f"{nxt['title']} \u00b7 {_format_window(nxt['start'], nxt['end'])}",
+                    inline=False,
+                )
+            except Exception:
+                pass
+        # Sends to different guilds are independent: post concurrently.
+        await asyncio.gather(*(self._announce_to(guild, embeds) for guild in self.guilds))
+
+    async def _announce_to(self, guild, embeds):
+        channel = self._announcement_channel_for(guild)
+        if not channel:
+            return
+        try:
+            await channel.send(embeds=embeds)
+            log.info("Announced free game(s) in %s (%s)", guild.name, channel.name)
+        except Exception as exc:
+            log.error("Failed to send announcement in %s: %s", guild.name, exc)
 
         config["last_announced"] = ids
         save_config(config)
@@ -846,13 +1226,169 @@ class EpicBot(discord.Client):
 
     @staticmethod
     def _delete_track_file(track):
-        """Remove a track's downloaded audio file."""
+        """Remove a track's audio file, unless it is a persistent-cache file.
+
+        Cache files are kept across plays and restarts so replays start
+        instantly; only stray non-cache downloads are removed.
+        """
+        _kill_stream_proc(track)
         path = track.filepath
-        if path:
+        if path and not _is_cache_file(path):
             try:
                 os.remove(path)
             except OSError:
                 pass
+
+    @staticmethod
+    def _purge_queue_files(gm):
+        """Drop queued tracks' file references (keeping cache files on disk)."""
+        for t in list(gm.queue):
+            _kill_stream_proc(t)
+            if t.filepath and not _is_cache_file(t.filepath):
+                try:
+                    os.remove(t.filepath)
+                except OSError:
+                    pass
+            t.filepath = None
+
+    async def _disconnect_voice(self, gm):
+        """Disconnect from voice, if connected (best effort)."""
+        vc = gm.guild.voice_client
+        if vc is not None and vc.is_connected():
+            try:
+                await vc.disconnect()
+            except Exception:
+                pass
+
+    # -- Fast start: prefetch + linger ---------------------------------------
+    def _cancel_linger(self, gm):
+        """Cancel a pending 'leave after idle' disconnect, if any."""
+        if gm.linger_task is not None and not gm.linger_task.done():
+            gm.linger_task.cancel()
+        gm.linger_task = None
+
+    def _schedule_prefetch(self, gm):
+        """Make sure the prefetch worker is running and knows about new work."""
+        if gm.prefetch_task is None or gm.prefetch_task.done():
+            gm.prefetch_task = asyncio.create_task(self._prefetch_loop(gm))
+        gm.prefetch_wake.set()
+
+    def _schedule_linger_disconnect(self, gm):
+        """Start (or restart) the idle timer that leaves the voice channel."""
+        self._cancel_linger(gm)
+        if VOICE_LINGER_SECONDS <= 0:
+            gm.linger_task = asyncio.create_task(self._disconnect_voice(gm))
+            return
+        gm.linger_task = asyncio.create_task(self._linger_disconnect(gm))
+
+    async def _linger_disconnect(self, gm):
+        """Wait out the linger window, then leave if the queue is still empty."""
+        try:
+            await asyncio.sleep(VOICE_LINGER_SECONDS)
+            async with gm.lock:
+                if gm.queue or gm.current:
+                    return  # something new arrived; stay connected
+            await self._disconnect_voice(gm)
+            log.info("Linger timeout in %s; left the voice channel.", gm.guild.name)
+        except asyncio.CancelledError:
+            pass
+        finally:
+            gm.linger_task = None
+
+    async def _prefetch_loop(self, gm):
+        """Download upcoming tracks in the background while the current one plays.
+
+        By the time a track reaches the front of the queue its audio is
+        usually already on disk, so playback starts almost instantly.
+        """
+        loop = asyncio.get_running_loop()
+        try:
+            while True:
+                gm.prefetch_wake.clear()
+                track = None
+                fut = None
+                async with gm.lock:
+                    # No voice-connection gate: prefetching while the bot is
+                    # still connecting overlaps the download with the
+                    # connect, so the first track can start the moment
+                    # the voice channel is ready. Cache files make this
+                    # cheap even for long playlists.
+                    pending = [
+                        t for t in gm.queue
+                        if not t.is_stream and not t.filepath and not t.dl_failed and t.dl_future is None
+                    ]
+                    # Cap how far ahead we download: count tracks already
+                    # on disk but not played yet. Comparing against the
+                    # whole undownloaded backlog instead would never fire
+                    # for playlists longer than MAX_PREFETCH_AHEAD.
+                    downloaded_ahead = sum(1 for t in gm.queue if t.filepath)
+                    if pending and downloaded_ahead + 1 <= MAX_PREFETCH_AHEAD:
+                        track = pending[0]
+                        fut = loop.create_future()
+                        track.dl_future = fut
+                if track is None or fut is None:
+                    await gm.prefetch_wake.wait()
+                    continue
+                try:
+                    if not track.url and track.spotify_meta is not None:
+                        yt_url, yt_dur, _ = await _match_spotify_track_on_youtube(track.spotify_meta)
+                        track.url = yt_url
+                        if not track.duration and yt_dur:
+                            track.duration = yt_dur
+                    track.filepath = await download_track_audio(track)
+                except Exception as exc:
+                    track.dl_failed = True
+                    log.warning("Prefetch failed for %s: %s", track.title or track.url, exc)
+                finally:
+                    track.dl_future = None
+                    if not fut.done():
+                        fut.set_result(None)
+        except asyncio.CancelledError:
+            pass
+        except Exception as exc:
+            log.error("Prefetch worker crashed in %s: %s", gm.guild.name, exc)
+        finally:
+            gm.prefetch_task = None
+            # Release anyone waiting on an in-flight download we won't finish.
+            for t in list(gm.queue):
+                f = t.dl_future
+                if f is not None and not f.done():
+                    f.set_result(None)
+
+    async def _ensure_track_audio(self, gm, track):
+        """Return a local audio path for a track, downloading if needed.
+
+        If the prefetch worker is already downloading this track, wait for
+        that download instead of starting a second one.
+        """
+        if track.filepath and os.path.exists(track.filepath):
+            return track.filepath
+        fut = track.dl_future
+        if fut is not None and not fut.done():
+            await fut  # prefetch in flight -- reuse its result
+            if track.filepath and os.path.exists(track.filepath):
+                return track.filepath
+            track.dl_failed = True
+            raise MusicError(f"Couldn't download the audio for **{track.title or track.url}**.")
+        if track.dl_failed:
+            raise MusicError(f"Couldn't download the audio for **{track.title or track.url}**.")
+        # Nothing in flight: resolve (Spotify -> YouTube) and download now.
+        if not track.url and track.spotify_meta is not None:
+            yt_url, yt_dur, _ = await _match_spotify_track_on_youtube(track.spotify_meta)
+            track.url = yt_url
+            if not track.duration and yt_dur:
+                track.duration = yt_dur
+        try:
+            path = await download_track_audio(track)
+            track.filepath = path
+            return path
+        except MusicError:
+            raise
+        except Exception as exc:
+            track.dl_failed = True
+            raise MusicError(
+                f"Couldn't download the audio for **{track.title or track.url}**: {exc}"
+            ) from exc
 
     def _after_cb(self, gm):
         """Callback fired by discord.py (from the audio thread) when playback ends."""
@@ -884,12 +1420,14 @@ class EpicBot(discord.Client):
                             log.info("Voice connection gone in %s; dropping queue.", gm.guild.name)
                         if gm.current:
                             self._delete_track_file(gm.current)
+                        self._purge_queue_files(gm)
                         gm.queue.clear()
                         gm.current = None
                         return
                     if not gm.queue:
                         break
                     track = gm.queue.popleft()
+                    gm.prefetch_wake.set()  # room for the worker to prefetch the next one
                     gm.loading_track = track
                     gm.skip_loading = False
 
@@ -906,6 +1444,7 @@ class EpicBot(discord.Client):
                             gm.loading_track = None
                             return
                         gm.current = track
+                        self._cancel_linger(gm)
                         gm.loading_track = None
                         audio = discord.FFmpegPCMAudio(
                             track.url,
@@ -966,17 +1505,74 @@ class EpicBot(discord.Client):
                         gm.loading_track = None
                         continue
 
+                play_started_at = time.monotonic()
+
+                # First-play fast path: stream audio from yt-dlp so the
+                # first fragment (not the full download) gates playback.
+                # Prefetched / cached tracks skip this and use the file.
+                # Spotify tracks need their YouTube match first.
+                if not track.url and track.spotify_meta is not None:
+                    try:
+                        yt_url, yt_dur, _ = await _match_spotify_track_on_youtube(track.spotify_meta)
+                        track.url = yt_url
+                        if not track.duration and yt_dur:
+                            track.duration = yt_dur
+                    except Exception:
+                        pass  # download path retries and reports the error
+                stream_proc = await _try_stream_track(track) if not track.filepath else None
+                if stream_proc is not None:
+                    async with gm.lock:
+                        if gm.skip_loading:
+                            _kill_stream_proc(track)
+                            gm.skip_loading = False
+                            gm.loading_track = None
+                            continue
+                        vc = gm.guild.voice_client
+                        if vc is None or not vc.is_connected():
+                            _kill_stream_proc(track)
+                            self._purge_queue_files(gm)
+                            gm.queue.clear()
+                            gm.current = None
+                            gm.loading_track = None
+                            return
+                        gm.current = track
+                        self._cancel_linger(gm)
+                        gm.loading_track = None
+                        audio = discord.FFmpegPCMAudio(
+                            stream_proc.stdout,
+                            executable=FFMPEG_PATH or "ffmpeg",
+                            pipe=True,
+                            before_options="-vn -loglevel error",
+                        )
+                        try:
+                            vc.play(audio, after=self._after_cb(gm))
+                        except Exception as exc:
+                            log.error("Failed to start stream playback in %s: %s", gm.guild.name, exc)
+                            _kill_stream_proc(track)
+                            gm.current = None
+                            started = False
+                        else:
+                            started = True
+                    if not started:
+                        await self._post(gm, content="\u26a0\ufe0f Couldn't start playback for that track.")
+                        continue
+                    log.info("Playing %s (stream, %.1fs to vc.play)", track.title, time.monotonic() - play_started_at)
+                    await self._post(gm, embed=build_now_playing_embed(track))
+                    return
+
+                # Audio is usually already on disk thanks to the prefetch
+                # worker, so this returns almost instantly for queued tracks.
                 try:
-                    track.filepath = await download_track_audio(track)
+                    track.filepath = await self._ensure_track_audio(gm, track)
                 except MusicError as exc:
-                    log.warning("Skipping %s: %s", track.title, exc)
+                    log.warning("Skipping %s: %s", track.title or track.url, exc)
                     await self._post(gm, content=f"\u26a0\ufe0f {exc}")
                     async with gm.lock:
                         gm.loading_track = None
                         gm.skip_loading = False
                     continue
                 except Exception as exc:
-                    log.error("Failed to download %s: %s", track.title, exc)
+                    log.error("Failed to prepare %s: %s", track.title or track.url, exc)
                     await self._post(
                         gm, content="\u26a0\ufe0f Something went wrong loading that track \u2014 skipping."
                     )
@@ -994,11 +1590,13 @@ class EpicBot(discord.Client):
                     vc = gm.guild.voice_client
                     if vc is None or not vc.is_connected():
                         self._delete_track_file(track)
+                        self._purge_queue_files(gm)
                         gm.queue.clear()
                         gm.current = None
                         gm.loading_track = None
                         return
                     gm.current = track
+                    self._cancel_linger(gm)
                     gm.loading_track = None
                     audio = discord.FFmpegPCMAudio(track.filepath, executable=FFMPEG_PATH or "ffmpeg")
                     try:
@@ -1014,16 +1612,27 @@ class EpicBot(discord.Client):
                 if not started:
                     await self._post(gm, content="\u26a0\ufe0f Couldn't start playback for that track.")
                     continue
+                log.info("Playing %s (file, %.1fs to vc.play)", track.title, time.monotonic() - play_started_at)
                 await self._post(gm, embed=build_now_playing_embed(track))
                 return
 
-            # Queue empty -- leave the voice channel.
-            vc = gm.guild.voice_client
-            if vc is not None and vc.is_connected():
-                try:
-                    await vc.disconnect()
-                except Exception:
-                    pass
+            # Queue empty -- leave right away on an explicit /stop, otherwise
+            # linger in case someone queues something new.
+            if gm.no_linger:
+                gm.no_linger = False
+                await self._disconnect_voice(gm)
+            else:
+                if VOICE_LINGER_SECONDS > 0:
+                    mins = VOICE_LINGER_SECONDS / 60
+                    when = f"{mins:.0f} minutes" if mins >= 1 else f"{VOICE_LINGER_SECONDS} seconds"
+                    await self._post(
+                        gm,
+                        content=(
+                            f"\u2705 Queue finished \u2014 I'll hang out for {when} in case "
+                            f"you want to add more, then leave. Use /play to queue a song."
+                        ),
+                    )
+                self._schedule_linger_disconnect(gm)
         finally:
             async with gm.lock:
                 gm.loading = False
@@ -1080,9 +1689,11 @@ class EpicBot(discord.Client):
 
     async def _stop_music(self, gm):
         """Stop playback, clear the queue, and leave the voice channel."""
+        self._cancel_linger(gm)
         async with gm.lock:
             if gm.current:
                 self._delete_track_file(gm.current)
+            self._purge_queue_files(gm)
             gm.queue.clear()
             gm.current = None
             gm.loading_track = None
@@ -1092,12 +1703,243 @@ class EpicBot(discord.Client):
         if vc is None:
             return
         if vc.is_playing() or vc.is_paused():
+            gm.no_linger = True  # /stop means leave now, don't linger
             vc.stop()  # the after-callback sees the empty queue and disconnects
         elif vc.is_connected():
+            await self._disconnect_voice(gm)
+
+    # -- Movie night ---------------------------------------------------------
+    def _active_vote(self, guild):
+        """The guild's active movie vote, if any."""
+        return self.movie_votes.get(guild.id)
+
+    async def _start_vote(self, interaction, genre, hours):
+        """Fetch TMDb candidates, post the vote message, arm the end timer."""
+        guild = interaction.guild
+        if guild is None:
+            raise MovieError("Movie night commands only work inside a server.")
+        if self._active_vote(guild) is not None:
+            raise MovieError(
+                "A movie vote is already running in this server — check it with "
+                "/movienight or stop it with /movienight cancel."
+            )
+        if not TMDB_API_KEY:
+            raise MovieError(
+                "Movie night needs a free TMDb API key: register at "
+                "https://www.themoviedb.org/settings/api, add "
+                "put your key in the bot's .env file as TMDB_API_KEY and restart the bot."
+            )
+        await interaction.response.defer()
+        try:
+            candidates = await fetch_candidates(TMDB_API_KEY, genre)
+        except MovieError:
+            raise
+        except Exception as exc:
+            log.error("TMDb fetch failed: %s", exc, exc_info=True)
+            raise MovieError(
+                "Couldn't reach TMDb right now — try again in a bit."
+            ) from exc
+
+        now = datetime.now().astimezone()
+        end_time = now + timedelta(hours=hours or DEFAULT_VOTE_HOURS)
+        vote = MovieVote(
+            guild_id=guild.id,
+            channel_id=interaction.channel.id,
+            started_by=interaction.user.id,
+            started_by_name=interaction.user.display_name,
+            genre=genre,
+            candidates=candidates,
+            end_time=end_time,
+        )
+        view = VoteView(self, vote)
+        vote.view = view
+        vote.message = await interaction.channel.send(
+            embed=build_vote_embed(vote), view=view)
+        self.movie_votes[guild.id] = vote
+        vote.end_task = asyncio.create_task(self._vote_end_timer(vote))
+        await interaction.followup.send(
+            f"\U0001f3ac Vote posted — ends {_ts(end_time)} "
+            f"(<t:{int(end_time.timestamp())}:R>).",
+            ephemeral=True,
+        )
+
+    async def _vote_end_timer(self, vote):
+        """Sleep until the vote's end time, then close it."""
+        try:
+            delay = (vote.end_time - datetime.now().astimezone()).total_seconds()
+            if delay > 0:
+                await asyncio.sleep(delay)
+            await self._end_vote(vote)
+        except asyncio.CancelledError:
+            pass
+        except Exception as exc:
+            log.error("Vote end timer failed (guild %s): %s", vote.guild_id, exc)
+
+    async def _end_vote(self, vote, cancelled_by=None):
+        """Close a vote: disable the buttons, then announce the winner."""
+        if self.movie_votes.get(vote.guild_id) is not vote:
+            return  # already ended or replaced
+        self.movie_votes.pop(vote.guild_id, None)
+        if vote.end_task is not None and not vote.end_task.done():
+            vote.end_task.cancel()
+        vote.end_task = None
+
+        # Grey out the vote buttons so late clicks can't reopen anything.
+        if vote.view is not None:
+            for child in vote.view.children:
+                child.disabled = True
             try:
-                await vc.disconnect()
+                await vote.message.edit(view=vote.view)
             except Exception:
                 pass
+
+        guild = self.get_guild(vote.guild_id)
+        channel = guild.get_channel(vote.channel_id) if guild else None
+        if channel is None:
+            return
+
+        if cancelled_by:
+            await channel.send(
+                f"\u274c Movie vote cancelled by {cancelled_by} — "
+                "start a new one with /movienight start.")
+            return
+
+        winner_idx = compute_winner(vote)
+        if winner_idx is None:
+            await channel.send(
+                "\U0001f3ac Movie vote finished with no votes — no movie chosen. "
+                "Try /movienight start again, maybe with a genre.")
+            return
+
+        winner = vote.candidates[winner_idx]
+        extras = {"runtime": None, "poster": None, "trailer": None}
+        if TMDB_API_KEY:
+            extras.update(await fetch_extras(TMDB_API_KEY, winner))
+        await channel.send(
+            embed=build_winner_embed(vote, winner, extras),
+            view=WinnerView(self, vote, winner, extras),
+        )
+        log.info("Movie vote won by '%s' in guild %s (%d votes)",
+                 winner.title, vote.guild_id, vote.total_votes())
+
+    # -- Game night ----------------------------------------------------------
+    def _active_game_vote(self, guild):
+        """The guild's active game vote, if any."""
+        return self.game_votes.get(guild.id)
+
+    async def _start_game_vote(self, interaction, mode, genre, hours):
+        """Fetch RAWG/browser candidates, post the vote, arm the end timer."""
+        guild = interaction.guild
+        if guild is None:
+            raise GameError("Game night commands only work inside a server.")
+        if self._active_game_vote(guild) is not None:
+            raise GameError(
+                "A game vote is already running in this server — check it "
+                "with /gamenight or stop it with /gamenight cancel."
+            )
+        if mode not in GAME_MODES:
+            raise GameError(f"Unknown mode '{mode}'.")
+        if mode != "browser" and not RAWG_API_KEY:
+            raise GameError(
+                f"{GAME_MODES[mode][0]} mode needs a free RAWG API key: "
+                "register at https://rawg.io/apidocs, add it to the bot's "
+                ".env file as RAWG_API_KEY and restart the bot. (Browser "
+                "mode works without any key.)"
+            )
+        await interaction.response.defer()
+        try:
+            candidates = await fetch_game_candidates(RAWG_API_KEY, mode, genre)
+        except GameError:
+            raise
+        except Exception as exc:
+            log.error("RAWG fetch failed: %s", exc, exc_info=True)
+            raise GameError(
+                "Couldn't reach RAWG right now — try again in a bit."
+            ) from exc
+
+        now = datetime.now().astimezone()
+        end_time = now + timedelta(hours=hours or DEFAULT_VOTE_HOURS)
+        vote = GameVote(
+            guild_id=guild.id,
+            channel_id=interaction.channel.id,
+            started_by=interaction.user.id,
+            started_by_name=interaction.user.display_name,
+            mode=mode,
+            genre=genre,
+            candidates=candidates,
+            end_time=end_time,
+        )
+        view = GameVoteView(self, vote)
+        vote.view = view
+        vote.message = await interaction.channel.send(
+            embed=build_game_vote_embed(vote), view=view)
+        self.game_votes[guild.id] = vote
+        vote.end_task = asyncio.create_task(self._game_vote_end_timer(vote))
+        await interaction.followup.send(
+            f"\U0001f3ae Vote posted — ends {_ts(end_time)} "
+            f"(<t:{int(end_time.timestamp())}:R>).",
+            ephemeral=True,
+        )
+
+    async def _game_vote_end_timer(self, vote):
+        """Sleep until the vote's end time, then close it."""
+        try:
+            delay = (vote.end_time - datetime.now().astimezone()).total_seconds()
+            if delay > 0:
+                await asyncio.sleep(delay)
+            await self._end_game_vote(vote)
+        except asyncio.CancelledError:
+            pass
+        except Exception as exc:
+            log.error("Game vote end timer failed (guild %s): %s",
+                      vote.guild_id, exc)
+
+    async def _end_game_vote(self, vote, cancelled_by=None):
+        """Close a game vote: disable the buttons, then announce the winner."""
+        if self.game_votes.get(vote.guild_id) is not vote:
+            return  # already ended or replaced
+        self.game_votes.pop(vote.guild_id, None)
+        if vote.end_task is not None and not vote.end_task.done():
+            vote.end_task.cancel()
+        vote.end_task = None
+
+        # Grey out the vote buttons so late clicks can't reopen anything.
+        if vote.view is not None:
+            for child in vote.view.children:
+                child.disabled = True
+            try:
+                await vote.message.edit(view=vote.view)
+            except Exception:
+                pass
+
+        guild = self.get_guild(vote.guild_id)
+        channel = guild.get_channel(vote.channel_id) if guild else None
+        if channel is None:
+            return
+
+        if cancelled_by:
+            await channel.send(
+                f"\u274c Game vote cancelled by {cancelled_by} — "
+                "start a new one with /gamenight start.")
+            return
+
+        winner_idx = compute_game_winner(vote)
+        if winner_idx is None:
+            await channel.send(
+                "\U0001f3ae Game vote finished with no votes — no game "
+                "chosen. Try /gamenight start again, maybe another mode.")
+            return
+
+        winner = vote.candidates[winner_idx]
+        extras = {"description": None, "screenshots": [], "website": None}
+        if RAWG_API_KEY and not winner.browser:
+            extras.update(await fetch_game_extras(RAWG_API_KEY, winner))
+        await channel.send(
+            embed=build_game_winner_embed(vote, winner, extras),
+            view=GameWinnerView(self, vote, winner, extras),
+        )
+        log.info("Game vote won by '%s' in guild %s (%d votes)",
+                 winner.name, vote.guild_id, vote.total_votes())
 
     async def on_voice_state_update(self, member, before, after):
         """Clean up music state if the bot itself gets disconnected from voice."""
@@ -1106,8 +1948,12 @@ class EpicBot(discord.Client):
         guild = member.guild
         gm = self.music_guilds.get(guild.id) if guild else None
         if gm and after.channel is None:
+            self._cancel_linger(gm)
+            if gm.prefetch_task is not None and not gm.prefetch_task.done():
+                gm.prefetch_task.cancel()
             if gm.current:
                 self._delete_track_file(gm.current)
+            self._purge_queue_files(gm)
             gm.queue.clear()
             gm.current = None
             log.info("Bot was disconnected from voice in %s; music state cleared.", guild.name)
@@ -1115,7 +1961,17 @@ class EpicBot(discord.Client):
     async def close(self):
         if self.announcement_task:
             self.announcement_task.cancel()
+        for vote in list(self.movie_votes.values()):
+            if vote.end_task is not None and not vote.end_task.done():
+                vote.end_task.cancel()
+        for vote in list(self.game_votes.values()):
+            if vote.end_task is not None and not vote.end_task.done():
+                vote.end_task.cancel()
         for gm in list(self.music_guilds.values()):
+            self._cancel_linger(gm)
+            for task in (gm.prefetch_task, gm.play_task):
+                if task is not None and not task.done():
+                    task.cancel()
             vc = gm.guild.voice_client
             if vc is not None and vc.is_connected():
                 try:
@@ -1132,37 +1988,40 @@ bot = EpicBot()
 # ---------------------------------------------------------------------------
 @bot.tree.command(name="free", description="Show the current free game(s) on the Epic Games Store.")
 async def cmd_free(interaction):
+    # Defer first: a cold fetch can outlast Discord's 3s ack window.
+    await interaction.response.defer()
     try:
         current, upcoming = await get_free_games()
     except Exception:
-        await interaction.response.send_message(
+        await interaction.followup.send(
             "Couldn't reach the Epic Games Store right now. Try again in a bit.",
             ephemeral=True,
         )
         return
     if not current and not upcoming:
-        await interaction.response.send_message("No free games found right now.", ephemeral=True)
+        await interaction.followup.send("No free games found right now.", ephemeral=True)
         return
     embeds = [build_free_game_embed(g) for g in current]
     embeds += [build_free_game_embed(g, is_upcoming=True) for g in upcoming]
-    await interaction.response.send_message(embeds=embeds)
+    await interaction.followup.send(embeds=embeds)
 
 
 @bot.tree.command(name="next", description="Show the upcoming free game(s) on the Epic Games Store.")
 async def cmd_next(interaction):
+    await interaction.response.defer()
     try:
         _, upcoming = await get_free_games()
     except Exception:
-        await interaction.response.send_message(
+        await interaction.followup.send(
             "Couldn't reach the Epic Games Store right now. Try again in a bit.",
             ephemeral=True,
         )
         return
     if not upcoming:
-        await interaction.response.send_message("No upcoming free games found right now.", ephemeral=True)
+        await interaction.followup.send("No upcoming free games found right now.", ephemeral=True)
         return
     embeds = [build_free_game_embed(g, is_upcoming=True) for g in upcoming]
-    await interaction.response.send_message(embeds=embeds)
+    await interaction.followup.send(embeds=embeds)
 
 
 @bot.tree.command(name="set_channel", description="Set the channel where free game announcements are posted (admin only).")
@@ -1185,19 +2044,70 @@ async def cmd_set_channel(interaction, channel: discord.TextChannel):
 
 
 # ---------------------------------------------------------------------------
+# Torrent search slash command
+# ---------------------------------------------------------------------------
+@bot.tree.command(
+    name="torrent",
+    description="Find safe magnet links to download a game (TPB + repack sites).",
+)
+@app_commands.describe(query="The game to search for (e.g. hollow knight)")
+async def cmd_torrent(interaction, query: str):
+    try:
+        await interaction.response.defer(ephemeral=True)
+        hits = await fetch_torrents(query)
+    except TorrentError as exc:
+        message = f"\u26a0\ufe0f {exc}"
+        if interaction.response.is_done():
+            await interaction.followup.send(message, ephemeral=True)
+        else:
+            await interaction.response.send_message(message, ephemeral=True)
+        return
+    except Exception as exc:
+        log.error("torrent command failed: %s", exc, exc_info=True)
+        message = ("\u26a0\ufe0f Something went wrong — check the bot's "
+                   "console for details.")
+        if interaction.response.is_done():
+            await interaction.followup.send(message, ephemeral=True)
+        else:
+            await interaction.response.send_message(message, ephemeral=True)
+        return
+    # Only the requester sees the results (ephemeral).
+    await interaction.followup.send(
+        embeds=[build_torrent_embed(h) for h in hits], ephemeral=True)
+
+
+# ---------------------------------------------------------------------------
 # Music slash commands
 # ---------------------------------------------------------------------------
 @bot.tree.command(name="play", description="Play music by song name, YouTube link/playlist, or Spotify link.")
 @app_commands.describe(query="A song name (e.g. drake headlines), YouTube link/playlist, or Spotify link")
 async def cmd_play(interaction, query: str):
+    gm = None
     try:
         if interaction.guild is None:
             raise MusicError("Music commands only work inside a server.")
         guild = interaction.guild
         gm = bot._guild_music(guild)
         await interaction.response.defer()
-        await bot._ensure_voice(interaction)
-        tracks, note = await resolve_track(query, interaction.user.display_name)
+        # Cancel any pending "leave after idle" first, so the bot can't
+        # disconnect while a request is still being processed.
+        bot._cancel_linger(gm)
+        # Connect to voice and resolve the query in parallel: both take
+        # ~1-2s of network time, and previously they ran back to back.
+        # The prefetch worker then starts downloading as soon as the
+        # queue is filled, overlapping with the followup below.
+        voice_task = asyncio.create_task(bot._ensure_voice(interaction))
+        resolve_task = asyncio.create_task(
+            resolve_track(query, interaction.user.display_name)
+        )
+        voice_res, resolve_res = await asyncio.gather(
+            voice_task, resolve_task, return_exceptions=True
+        )
+        if isinstance(voice_res, BaseException):
+            raise voice_res
+        if isinstance(resolve_res, BaseException):
+            raise resolve_res
+        tracks, note = resolve_res
         async with gm.lock:
             gm.channel = interaction.channel
             gm.queue.extend(tracks)
@@ -1205,46 +2115,49 @@ async def cmd_play(interaction, query: str):
             idle = (vc is None or not (vc.is_playing() or vc.is_paused())) and not gm.loading
             if idle:
                 gm.loading = True
-        if idle:
-            await bot._play_next(gm)
+        # Start downloading upcoming tracks in the background right away.
+        bot._schedule_prefetch(gm)
+        # Acknowledge immediately; playback (and any failure) is reported by
+        # the player itself via the music channel.
         first = tracks[0]
         if len(tracks) == 1:
-            if idle and gm.current is None:
-                await interaction.followup.send(
-                    f"\u26a0\ufe0f Couldn't start playback for **{first.title}**.",
-                    ephemeral=True,
-                )
-                return
+            title = first.title or first.url or "your link"
             verb = "Playing" if idle else "Queued"
             extra = " _(Spotify link \u2192 YouTube match)_" if first.source == "Spotify" else ""
             if not idle and gm.current and gm.current.is_stream:
                 extra += " _(live radio is playing \u2014 use /skip to switch now)_"
             dur = f" \u00b7 {_fmt_duration(first.duration)}" if first.duration else ""
-            await interaction.followup.send(f"\u25b6\ufe0f {verb}: **{first.title}**{extra}{dur}")
+            await interaction.followup.send(f"\u25b6\ufe0f {verb}: **{title}**{extra}{dur}")
         else:
+            suffix = note or ""
             if first.source == "Spotify":
-                suffix = note or ""
                 await interaction.followup.send(
                     f"\u2795 Queued **{len(tracks)}** tracks{suffix}"
                 )
             else:
-                suffix = note or ""
                 await interaction.followup.send(
                     f"\u2795 Queued **{len(tracks)}** tracks from that playlist{suffix}"
                 )
+        if idle:
+            gm.play_task = asyncio.create_task(bot._play_next(gm))
     except MusicError as exc:
         message = f"\u26a0\ufe0f {exc}"
         if interaction.response.is_done():
             await interaction.followup.send(message, ephemeral=True)
         else:
             await interaction.response.send_message(message, ephemeral=True)
+        if gm is not None:
+            # Keep the idle-leave timer running if we're still sitting in voice.
+            bot._schedule_linger_disconnect(gm)
     except Exception as exc:
         log.error("play command failed: %s", exc, exc_info=True)
-        message = "\u26a0\ufe0f Something went wrong \u2014 check the bot's console for details."
+        message = "\u26a0\ufe0f Something went wrong — check the bot's console for details."
         if interaction.response.is_done():
             await interaction.followup.send(message, ephemeral=True)
         else:
             await interaction.response.send_message(message, ephemeral=True)
+        if gm is not None:
+            bot._schedule_linger_disconnect(gm)
 
 
 @bot.tree.command(name="radio", description="Search for a live radio station and play it in your voice channel.")
@@ -1387,7 +2300,8 @@ async def cmd_stop(interaction):
     gm = bot._guild_music(guild)
     vc = guild.voice_client
     playing = vc is not None and (vc.is_playing() or vc.is_paused())
-    if not playing and not gm.queue:
+    connected = vc is not None and vc.is_connected()
+    if not playing and not gm.queue and not connected:
         await interaction.response.send_message("I'm not playing anything right now.", ephemeral=True)
         return
     await bot._stop_music(gm)
@@ -1442,7 +2356,7 @@ async def cmd_queue(interaction):
 @bot.tree.command(name="help", description="Show how to use the bot.")
 async def cmd_help(interaction):
     embed = discord.Embed(
-        title="Epic Games Free Game Bot",
+        title="Truss Bot",
         color=COLOR_FREE,
         description=(
             "I keep you posted on the latest free games from the Epic Games Store "
@@ -1457,12 +2371,164 @@ async def cmd_help(interaction):
             "\u2022 **/radio_search** \u2014 browse live radio stations and pick one from a menu\n"
             "\u2022 **/queue** \u2014 what's playing and what's up next\n"
             "\u2022 **/pause**, **/resume**, **/skip**, **/stop** \u2014 playback controls (anyone can `/skip` anytime)\n\n"
+            "**Movie night**\n"
+            "• **/movienight start** — start a vote (pick a genre, or leave empty for trending picks)\n"
+            "• **/movienight cancel** — stop the running vote\n"
+            "Click the number buttons to vote; the winner gets a **Schedule watch "
+            "night** button that creates a Discord event.\n\n"
+            "**Game night**\n"
+            "• **/gamenight start** — vote on a game to play together: coop, party, "
+            "browser (free, no downloads) or surprise mode\n"
+            "• **/gamenight cancel** — stop the running vote\n"
+            "Same button voting as movie night; the winner gets a **Schedule game "
+            "night** button. Co-op/party/surprise need a free RAWG key (RAWG_API_KEY "
+            "in .env); browser mode works without one.\n\n"
+            "**Game torrents**\n"
+            "• **/torrent** — search The Pirate Bay and the FitGirl/DODI repack "
+            "sites for a game; get up to two safe magnet links (only you see "
+            "the results)\n\n"
             "Spotify links play the YouTube match (Spotify doesn't allow bots to stream "
             "their own audio). Music needs this bot process running with ffmpeg installed."
         ),
     )
     embed.set_footer(text="Epic Games Free Game Bot \u00b7 100% free & open source")
     await interaction.response.send_message(embed=embed)
+
+# ---------------------------------------------------------------------------
+# Movie night slash commands
+# ---------------------------------------------------------------------------
+# discord.py 2.7: groups are app_commands.Group objects registered with
+# tree.add_command further down (CommandTree has no .group() decorator).
+movienight_group = app_commands.Group(
+    name="movienight",
+    description="Vote on what movie to watch together (/movienight start).",
+)
+
+
+@movienight_group.command(
+    name="start",
+    description="Start a movie vote (genre optional; default: trending picks).")
+@app_commands.describe(
+    genre="Genre to pull candidates from (empty = trending picks)",
+    hours="How long voting stays open, in hours (1-72, default 24)",
+)
+@app_commands.choices(genre=[app_commands.Choice(name=g, value=g) for g in sorted(GENRES)])
+async def cmd_movienight_start(interaction, genre: str | None = None, hours: int | None = None):
+    try:
+        if hours is not None:
+            hours = max(1, min(72, hours))  # self-validate the range
+        await bot._start_vote(interaction, genre, hours)
+    except MovieError as exc:
+        message = f"\u26a0\ufe0f {exc}"
+        if interaction.response.is_done():
+            await interaction.followup.send(message, ephemeral=True)
+        else:
+            await interaction.response.send_message(message, ephemeral=True)
+    except Exception as exc:
+        log.error("movienight start failed: %s", exc, exc_info=True)
+        message = "\u26a0\ufe0f Something went wrong — check the bot's console for details."
+        if interaction.response.is_done():
+            await interaction.followup.send(message, ephemeral=True)
+        else:
+            await interaction.response.send_message(message, ephemeral=True)
+
+
+@movienight_group.command(name="cancel", description="Cancel the running movie vote.")
+async def cmd_movienight_cancel(interaction):
+    guild = interaction.guild
+    if guild is None:
+        await interaction.response.send_message(
+            "Movie night commands only work inside a server.", ephemeral=True)
+        return
+    vote = bot._active_vote(guild)
+    if vote is None:
+        await interaction.response.send_message("No vote is running.", ephemeral=True)
+        return
+    allowed = (interaction.user.id == vote.started_by
+               or interaction.user.guild_permissions.manage_guild)
+    if not allowed:
+        await interaction.response.send_message(
+            "Only the person who started the vote (or a server admin) "
+            "can cancel it.", ephemeral=True)
+        return
+    await bot._end_vote(vote, cancelled_by=interaction.user.display_name)
+    await interaction.response.send_message("\u274c Vote cancelled.", ephemeral=True)
+
+
+bot.tree.add_command(movienight_group)
+
+
+# ---------------------------------------------------------------------------
+# Game night slash commands
+# ---------------------------------------------------------------------------
+gamenight_group = app_commands.Group(
+    name="gamenight",
+    description="Vote on what game to play together (/gamenight start).",
+)
+
+
+@gamenight_group.command(
+    name="start",
+    description="Start a game vote (mode: coop, party, browser, surprise).")
+@app_commands.describe(
+    mode="What to pick from: coop (co-op games), party (party/local), "
+         "browser (free browser games, no key needed), surprise (top-rated)",
+    genre="Genre to pull candidates from (coop/party/surprise only)",
+    hours="How long voting stays open, in hours (1-72, default 24)",
+)
+@app_commands.choices(
+    mode=[app_commands.Choice(name=f"{label} ({key})", value=key)
+          for key, (label, _) in GAME_MODES.items()],
+    genre=[app_commands.Choice(name=g, value=g) for g in sorted(GAME_GENRES)],
+)
+async def cmd_gamenight_start(interaction, mode: str = "coop",
+                              genre: str | None = None,
+                              hours: int | None = None):
+    try:
+        if hours is not None:
+            hours = max(1, min(72, hours))  # self-validate the range
+        await bot._start_game_vote(interaction, mode, genre, hours)
+    except (GameError, MovieError) as exc:
+        message = f"\u26a0\ufe0f {exc}"
+        if interaction.response.is_done():
+            await interaction.followup.send(message, ephemeral=True)
+        else:
+            await interaction.response.send_message(message, ephemeral=True)
+    except Exception as exc:
+        log.error("gamenight start failed: %s", exc, exc_info=True)
+        message = "\u26a0\ufe0f Something went wrong — check the bot's console for details."
+        if interaction.response.is_done():
+            await interaction.followup.send(message, ephemeral=True)
+        else:
+            await interaction.response.send_message(message, ephemeral=True)
+
+
+@gamenight_group.command(name="cancel", description="Cancel the running game vote.")
+async def cmd_gamenight_cancel(interaction):
+    guild = interaction.guild
+    if guild is None:
+        await interaction.response.send_message(
+            "Game night commands only work inside a server.", ephemeral=True)
+        return
+    vote = bot._active_game_vote(guild)
+    if vote is None:
+        await interaction.response.send_message("No game vote is running.",
+                                                ephemeral=True)
+        return
+    allowed = (interaction.user.id == vote.started_by
+               or interaction.user.guild_permissions.manage_guild)
+    if not allowed:
+        await interaction.response.send_message(
+            "Only the person who started the vote (or a server admin) "
+            "can cancel it.", ephemeral=True)
+        return
+    await bot._end_game_vote(vote, cancelled_by=interaction.user.display_name)
+    await interaction.response.send_message("\u274c Game vote cancelled.",
+                                            ephemeral=True)
+
+
+bot.tree.add_command(gamenight_group)
+
 
 # ---------------------------------------------------------------------------
 # Entry point
@@ -1491,6 +2557,17 @@ def main():
             "ffmpeg not found \u2014 music playback won't work. Install ffmpeg "
             "(e.g. 'sudo pacman -S ffmpeg' or 'sudo apt install ffmpeg') or set "
             "FFMPEG_PATH in .env. Free-game features still work."
+        )
+    if not TMDB_API_KEY:
+        log.warning(
+            "TMDB_API_KEY not set — /movienight won't work until you add a free "
+            "TMDb API key to .env (see README.md)."
+        )
+    if not RAWG_API_KEY:
+        log.warning(
+            "RAWG_API_KEY not set — /gamenight coop/party/surprise modes won't "
+            "work until you add a free RAWG key to .env (browser mode still "
+            "works, see README.md)."
         )
     bot.once_mode = args.once
     bot.run(TOKEN)
