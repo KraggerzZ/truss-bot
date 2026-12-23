@@ -18,13 +18,16 @@ browser mode works without any key). Music playback requires ffmpeg.
 
 import argparse
 import asyncio
+import io
 import json
 import logging
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import uuid
 from collections import deque
@@ -148,8 +151,114 @@ FFMPEG_PATH = (
 
 # Reconnect flags for live internet radio streams played directly by ffmpeg.
 FFMPEG_STREAM_BEFORE_OPTS = (
-    "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5 -nostdin"
+    "-rw_timeout 5000000 -reconnect 1 -reconnect_streamed 1 "
+    "-reconnect_delay_max 3 -reconnect_at_eof 1 -nostdin"
 )
+
+# Live radio goes through BufferedStreamAudio below, not FFmpegPCMAudio:
+# discord.py's AudioPlayer calls read() every 20ms and treats a short read
+# as end-of-stream, so a network hiccup on a plain MP3/HLS stream shows up
+# as a skip (or a premature stop). A background thread fills a jitter
+# buffer ahead of the player instead; read() waits for data and pads
+# brief underflows with silence rather than dropping frames.
+_STREAM_FRAME_SIZE = 3840  # 20ms of 48kHz stereo s16le PCM
+_STREAM_PREFILL_FRAMES = 50  # ~1s of cushion before the first frame
+_STREAM_MAX_BUFFERED_FRAMES = 150  # cap at ~3s so pause/stop stay snappy
+_STREAM_UNDERFLOW_WAIT = 0.25
+
+
+class BufferedStreamAudio(discord.AudioSource):
+    """FFmpeg -> PCM audio source with a pre-filled jitter buffer."""
+
+    def __init__(self, source, *, executable, before_options=None):
+        args = [executable]
+        if before_options:
+            args.extend(shlex.split(before_options))
+        args.extend((
+            "-i", source,
+            "-f", "s16le", "-ar", "48000", "-ac", "2",
+            "-loglevel", "warning", "-blocksize", str(io.DEFAULT_BUFFER_SIZE),
+            "pipe:1",
+        ))
+        try:
+            self._process = subprocess.Popen(
+                args, stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            )
+        except (FileNotFoundError, subprocess.SubprocessError) as exc:
+            raise discord.ClientException(f"Could not start ffmpeg: {exc}") from exc
+        self._cond = threading.Condition()
+        self._frames: deque[bytes] = deque()
+        self._stopped = False
+        self._producer_done = False
+        self._prefilled = False
+        self._thread = threading.Thread(
+            target=self._produce, name="radio-stream-buffer", daemon=True)
+        self._thread.start()
+
+    def _produce(self):
+        try:
+            stdout = self._process.stdout
+            while not self._stopped:
+                frame = bytearray()
+                while len(frame) < _STREAM_FRAME_SIZE:
+                    chunk = stdout.read(_STREAM_FRAME_SIZE - len(frame))
+                    if not chunk:
+                        break
+                    frame.extend(chunk)
+                if len(frame) < _STREAM_FRAME_SIZE:
+                    break  # EOF: drop the partial frame
+                with self._cond:
+                    while (len(self._frames) >= _STREAM_MAX_BUFFERED_FRAMES
+                           and not self._stopped):
+                        self._cond.wait(timeout=1.0)
+                    if self._stopped:
+                        break
+                    self._frames.append(bytes(frame))
+                    self._cond.notify_all()
+        except Exception:
+            pass
+        finally:
+            with self._cond:
+                self._producer_done = True
+                self._cond.notify_all()
+
+    def read(self):
+        with self._cond:
+            if not self._prefilled:
+                # Wait for a ~1s cushion (or EOF/stop) before first frame.
+                deadline = time.monotonic() + 3.0
+                while (len(self._frames) < _STREAM_PREFILL_FRAMES
+                       and not self._producer_done and not self._stopped):
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    self._cond.wait(timeout=min(remaining, _STREAM_UNDERFLOW_WAIT))
+                self._prefilled = True
+            deadline = time.monotonic() + _STREAM_UNDERFLOW_WAIT
+            while not self._frames and not self._producer_done and not self._stopped:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                self._cond.wait(timeout=remaining)
+            if self._frames:
+                return self._frames.popleft()
+            if self._producer_done or self._stopped:
+                return b""
+            # Brief underflow: keep the player's 20ms pacing with silence
+            # instead of returning b'' (which ends playback).
+            return bytes(_STREAM_FRAME_SIZE)
+
+    def cleanup(self):
+        with self._cond:
+            self._stopped = True
+            self._cond.notify_all()
+        try:
+            self._process.kill()
+        except Exception:
+            pass
+        if threading.current_thread() is not self._thread:
+            self._thread.join(timeout=2.0)
 
 # Cap how many videos we pull from a YouTube playlist in one go.
 MAX_PLAYLIST_ITEMS = 100
@@ -1446,14 +1555,17 @@ class EpicBot(discord.Client):
                         gm.current = track
                         self._cancel_linger(gm)
                         gm.loading_track = None
-                        audio = discord.FFmpegPCMAudio(
+                        audio = BufferedStreamAudio(
                             track.url,
                             executable=FFMPEG_PATH or "ffmpeg",
                             before_options=FFMPEG_STREAM_BEFORE_OPTS,
-                            options="-vn",
                         )
                         try:
-                            vc.play(audio, after=self._after_cb(gm))
+                            vc.play(
+                                audio, after=self._after_cb(gm),
+                                bitrate=192, fec=True, expected_packet_loss=0.1,
+                                application="audio", signal_type="music",
+                            )
                         except Exception as exc:
                             log.error(
                                 "Failed to start radio stream %s in %s: %s",
