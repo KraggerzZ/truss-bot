@@ -99,19 +99,27 @@ async def _rawg_get(api_key, path, params=None):
     """GET one RAWG endpoint and return parsed JSON. Raises GameError."""
     query = {"key": api_key}
     query.update(params or {})
-    async with aiohttp.ClientSession() as session:
-        async with session.get(f"{RAWG_API}{path}", params=query) as resp:
-            if resp.status in (401, 403):
-                raise GameError(
-                    "RAWG rejected the API key. Check RAWG_API_KEY in .env "
-                    "(get a free key at https://rawg.io/apidocs)."
-                )
-            if resp.status == 429:
-                raise GameError(
-                    "RAWG is rate-limiting us right now — try again in a bit.")
-            if resp.status >= 400:
-                raise GameError(f"RAWG request failed (HTTP {resp.status}).")
-            return await resp.json()
+    # Bound the request so a hung connection can't stall a vote forever;
+    # timeouts surface as GameError like other request failures.
+    timeout = aiohttp.ClientTimeout(total=30)
+    try:
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.get(f"{RAWG_API}{path}", params=query) as resp:
+                if resp.status in (401, 403):
+                    raise GameError(
+                        "RAWG rejected the API key. Check RAWG_API_KEY in .env "
+                        "(get a free key at https://rawg.io/apidocs)."
+                    )
+                if resp.status == 429:
+                    raise GameError(
+                        "RAWG is rate-limiting us right now — try again in a bit.")
+                if resp.status >= 400:
+                    raise GameError(f"RAWG request failed (HTTP {resp.status}).")
+                return await resp.json()
+    except GameError:
+        raise
+    except (asyncio.TimeoutError, aiohttp.ClientError) as exc:
+        raise GameError("Couldn't reach RAWG right now — try again in a bit.") from exc
 
 
 async def _resolve_tag(api_key, slug):

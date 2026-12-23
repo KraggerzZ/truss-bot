@@ -215,7 +215,10 @@ config = load_config()
 # ---------------------------------------------------------------------------
 async def fetch_free_games():
     """Fetch the raw free-games feed from the Epic Games Store API."""
-    async with aiohttp.ClientSession() as session:
+    # Generous bound so a hung connection can't stall /free, /next, or the
+    # hourly check forever; callers already turn failures into a retry hint.
+    timeout = aiohttp.ClientTimeout(total=30)
+    async with aiohttp.ClientSession(timeout=timeout) as session:
         async with session.get(
             API_URL, params=API_PARAMS, headers={"User-Agent": USER_AGENT}
         ) as resp:
@@ -464,17 +467,26 @@ def _cache_lookup(track):
     if not vid or not AUDIO_CACHE_DIR.exists():
         return None
     try:
-        candidates = sorted(
-            (p for p in AUDIO_CACHE_DIR.iterdir()
-             if p.name.startswith(f"{vid}.") and p.is_file() and p.stat().st_size > 0
-             and not p.name.endswith((".part", ".ytdl", ".json"))),
-            key=lambda p: p.stat().st_mtime, reverse=True,
-        )
+        # One stat per matching entry (scandir + cached stat), newest first:
+        # same selection as before, without re-statting every candidate.
+        with os.scandir(AUDIO_CACHE_DIR) as entries:
+            best = None
+            for entry in entries:
+                if not entry.name.startswith(f"{vid}.") or entry.name.endswith((".part", ".ytdl", ".json")):
+                    continue
+                try:
+                    if not entry.is_file():
+                        continue
+                    st = entry.stat()
+                except OSError:
+                    continue
+                if st.st_size > 0 and (best is None or st.st_mtime > best[0]):
+                    best = (st.st_mtime, entry.path)
+        if best is None:
+            return None
+        path = best[1]
     except OSError:
         return None
-    if not candidates:
-        return None
-    path = str(candidates[0])
     sidecar = AUDIO_CACHE_DIR / f"{vid}.json"
     try:
         if sidecar.exists():
@@ -937,20 +949,23 @@ class EpicBot(discord.Client):
         sync() returns the list Discord actually stored, so log the count.
         """
         targets = list(guilds) if guilds is not None else list(self.guilds)
-        for guild in targets:
-            try:
-                self.tree.copy_global_to(guild=guild)
-                synced = await self.tree.sync(guild=guild)
-                log.info("Synced %d commands for %s", len(synced), guild.name)
-            except Exception as exc:
-                log.warning("Failed to sync commands for %s: %s", guild.name, exc)
+        # Guilds are independent: sync them concurrently (copy_global_to is
+        # synchronous and runs before each await, so no shared-state race).
+        await asyncio.gather(*(self._sync_one(guild) for guild in targets))
+
+    async def _sync_one(self, guild):
+        try:
+            self.tree.copy_global_to(guild=guild)
+            synced = await self.tree.sync(guild=guild)
+            log.info("Synced %d commands for %s", len(synced), guild.name)
+        except Exception as exc:
+            log.warning("Failed to sync commands for %s: %s", guild.name, exc)
 
     async def on_ready(self):
         log.info("Logged in as %s (%s)", self.user, self.user.id)
-        # Sync slash commands for every guild we're in (instant availability).
-        await self._sync_commands()
-        # Do an initial check so the first free game is announced right away.
-        await self._check_and_announce()
+        # Syncing commands and the initial free-game check are independent:
+        # run them together so startup (and first announcement) is faster.
+        await asyncio.gather(self._sync_commands(), self._check_and_announce())
         # In once-mode we're done -- shut the client down and let the process exit.
         if self.once_mode:
             log.info("Once-mode complete; closing the client.")
@@ -1021,15 +1036,18 @@ class EpicBot(discord.Client):
                 )
             except Exception:
                 pass
-        for guild in self.guilds:
-            channel = self._announcement_channel_for(guild)
-            if not channel:
-                continue
-            try:
-                await channel.send(embeds=embeds)
-                log.info("Announced free game(s) in %s (%s)", guild.name, channel.name)
-            except Exception as exc:
-                log.error("Failed to send announcement in %s: %s", guild.name, exc)
+        # Sends to different guilds are independent: post concurrently.
+        await asyncio.gather(*(self._announce_to(guild, embeds) for guild in self.guilds))
+
+    async def _announce_to(self, guild, embeds):
+        channel = self._announcement_channel_for(guild)
+        if not channel:
+            return
+        try:
+            await channel.send(embeds=embeds)
+            log.info("Announced free game(s) in %s (%s)", guild.name, channel.name)
+        except Exception as exc:
+            log.error("Failed to send announcement in %s: %s", guild.name, exc)
 
         config["last_announced"] = ids
         save_config(config)

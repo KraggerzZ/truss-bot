@@ -74,19 +74,27 @@ async def _tmdb_get(api_key, path, params=None):
     else:
         # v3 API key (32-char hex) -> query parameter.
         query["api_key"] = api_key
-    async with aiohttp.ClientSession() as session:
-        async with session.get(f"{TMDB_API}{path}", params=query,
-                               headers=headers) as resp:
-            if resp.status == 401:
-                raise MovieError(
-                    "TMDb rejected the API key. Check TMDB_API_KEY in .env "
-                    "(get a free key at https://www.themoviedb.org/settings/api)."
-                )
-            if resp.status == 429:
-                raise MovieError("TMDb is rate-limiting us right now — try again in a minute.")
-            if resp.status >= 400:
-                raise MovieError(f"TMDb request failed (HTTP {resp.status}).")
-            return await resp.json()
+    # Bound the request so a hung connection can't stall a vote forever;
+    # timeouts surface as MovieError like other request failures.
+    timeout = aiohttp.ClientTimeout(total=30)
+    try:
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.get(f"{TMDB_API}{path}", params=query,
+                                   headers=headers) as resp:
+                if resp.status == 401:
+                    raise MovieError(
+                        "TMDb rejected the API key. Check TMDB_API_KEY in .env "
+                        "(get a free key at https://www.themoviedb.org/settings/api)."
+                    )
+                if resp.status == 429:
+                    raise MovieError("TMDb is rate-limiting us right now — try again in a minute.")
+                if resp.status >= 400:
+                    raise MovieError(f"TMDb request failed (HTTP {resp.status}).")
+                return await resp.json()
+    except MovieError:
+        raise
+    except (asyncio.TimeoutError, aiohttp.ClientError) as exc:
+        raise MovieError("Couldn't reach TMDb right now — try again in a bit.") from exc
 
 
 def _normalize_candidate(entry):
