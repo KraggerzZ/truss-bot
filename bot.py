@@ -300,6 +300,12 @@ YDL_FLAT_OPTS = {"quiet": True, "no_warnings": True, "extract_flat": True}
 # before disconnecting. 0 = leave immediately. Override with VOICE_LINGER_SECONDS.
 VOICE_LINGER_SECONDS = int(os.getenv("VOICE_LINGER_SECONDS", "300"))
 
+# How long (seconds) to keep playing in a voice channel with no non-bot
+# listeners before leaving. The timer starts when the channel becomes
+# empty (not when the bot joins) and resets if someone rejoins.
+# Override with VOICE_EMPTY_SECONDS.
+VOICE_EMPTY_SECONDS = int(os.getenv("VOICE_EMPTY_SECONDS", "300"))
+
 # How many upcoming tracks the prefetch worker keeps downloaded at most,
 # so a huge playlist doesn't fill the disk before it's played. With
 # ~2MB tracks the persistent cache makes a deeper look-ahead cheap.
@@ -1002,6 +1008,7 @@ class GuildMusic:
         self.prefetch_task: asyncio.Task | None = None
         self.prefetch_wake = asyncio.Event()  # set when new prefetch work arrives
         self.linger_task: asyncio.Task | None = None
+        self.empty_task: asyncio.Task | None = None  # 'leave if channel is empty' timer
         self.no_linger: bool = False  # True when an explicit /stop demands leaving now
         self.loading_track: Track | None = None
         self.skip_loading: bool = False
@@ -1322,6 +1329,10 @@ class EpicBot(discord.Client):
             await channel.connect()
         elif vc.channel != channel:
             await vc.move_to(channel)
+        if interaction.guild is not None:
+            # Requester is in the channel, so this cancels any stale
+            # empty-channel timer; it re-arms if they leave.
+            self._schedule_empty_check(self._guild_music(interaction.guild))
         return channel
 
     async def _post(self, gm, content=None, embed=None):
@@ -1385,6 +1396,7 @@ class EpicBot(discord.Client):
     def _schedule_linger_disconnect(self, gm):
         """Start (or restart) the idle timer that leaves the voice channel."""
         self._cancel_linger(gm)
+        self._schedule_empty_check(gm)
         if VOICE_LINGER_SECONDS <= 0:
             gm.linger_task = asyncio.create_task(self._disconnect_voice(gm))
             return
@@ -1403,6 +1415,82 @@ class EpicBot(discord.Client):
             pass
         finally:
             gm.linger_task = None
+
+    def _channel_has_listeners(self, gm):
+        """True if a non-bot member is in the bot's voice channel."""
+        vc = gm.guild.voice_client
+        if vc is None or not vc.is_connected() or getattr(vc, "channel", None) is None:
+            return False
+        for member in getattr(vc.channel, "members", None) or []:
+            if getattr(member, "bot", False):
+                continue
+            if self.user is not None and getattr(member, "id", None) == self.user.id:
+                continue
+            return True
+        return False
+
+    def _cancel_empty_check(self, gm):
+        """Cancel a pending 'leave if channel is empty' timer, if any."""
+        if gm.empty_task is not None and not gm.empty_task.done():
+            gm.empty_task.cancel()
+        gm.empty_task = None
+
+    def _schedule_empty_check(self, gm):
+        """Arm the empty-channel leave timer if nobody is listening.
+
+        Call whenever occupancy may have changed: on join, when a track
+        starts, and on voice-state updates. A running timer is not reset
+        by repeated calls, so the 5-minute clock only starts when the
+        channel actually becomes empty and resets when someone rejoins.
+        """
+        vc = gm.guild.voice_client
+        if vc is None or not vc.is_connected():
+            self._cancel_empty_check(gm)
+            return
+        if self._channel_has_listeners(gm):
+            self._cancel_empty_check(gm)
+            return
+        if gm.empty_task is not None and not gm.empty_task.done():
+            return  # already counting; don't reset the clock
+        gm.empty_task = asyncio.create_task(self._empty_channel_disconnect(gm))
+
+    async def _empty_channel_disconnect(self, gm):
+        """Wait out the empty window, then leave if still nobody is listening."""
+        try:
+            await asyncio.sleep(VOICE_EMPTY_SECONDS)
+            if self._channel_has_listeners(gm):
+                return  # someone came back during the window
+            self._cancel_linger(gm)
+            vc = None
+            async with gm.lock:
+                if self._channel_has_listeners(gm):
+                    return
+                vc = gm.guild.voice_client
+                if vc is None or not vc.is_connected():
+                    gm.queue.clear()
+                    gm.current = None
+                    return
+                if gm.current:
+                    self._delete_track_file(gm.current)
+                self._purge_queue_files(gm)
+                gm.queue.clear()
+                gm.current = None
+                gm.loading_track = None
+                if gm.loading:
+                    gm.skip_loading = True
+                if vc.is_playing() or vc.is_paused():
+                    # Let the after-callback run _play_next, which sees
+                    # the empty queue and (with no_linger) disconnects.
+                    gm.no_linger = True
+                    vc.stop()
+                else:
+                    await self._disconnect_voice(gm)
+            log.info("No listeners in %s for %ss; left the voice channel.",
+                     gm.guild.name, VOICE_EMPTY_SECONDS)
+        except asyncio.CancelledError:
+            pass
+        finally:
+            gm.empty_task = None
 
     async def _prefetch_loop(self, gm):
         """Download upcoming tracks in the background while the current one plays.
@@ -1554,6 +1642,7 @@ class EpicBot(discord.Client):
                             return
                         gm.current = track
                         self._cancel_linger(gm)
+                        self._schedule_empty_check(gm)
                         gm.loading_track = None
                         audio = BufferedStreamAudio(
                             track.url,
@@ -1649,6 +1738,7 @@ class EpicBot(discord.Client):
                             return
                         gm.current = track
                         self._cancel_linger(gm)
+                        self._schedule_empty_check(gm)
                         gm.loading_track = None
                         audio = discord.FFmpegPCMAudio(
                             stream_proc.stdout,
@@ -1709,6 +1799,7 @@ class EpicBot(discord.Client):
                         return
                     gm.current = track
                     self._cancel_linger(gm)
+                    self._schedule_empty_check(gm)
                     gm.loading_track = None
                     audio = discord.FFmpegPCMAudio(track.filepath, executable=FFMPEG_PATH or "ffmpeg")
                     try:
@@ -1802,6 +1893,7 @@ class EpicBot(discord.Client):
     async def _stop_music(self, gm):
         """Stop playback, clear the queue, and leave the voice channel."""
         self._cancel_linger(gm)
+        self._cancel_empty_check(gm)
         async with gm.lock:
             if gm.current:
                 self._delete_track_file(gm.current)
@@ -2056,10 +2148,19 @@ class EpicBot(discord.Client):
     async def on_voice_state_update(self, member, before, after):
         """Clean up music state if the bot itself gets disconnected from voice."""
         if self.user is None or member.id != self.user.id:
+            # Someone joined/left/moved: re-evaluate whether the bot's
+            # channel still has listeners (starts the empty timer if not).
+            if member.guild is not None:
+                gm = self.music_guilds.get(member.guild.id)
+                if gm is not None:
+                    self._schedule_empty_check(gm)
             return
         guild = member.guild
         gm = self.music_guilds.get(guild.id) if guild else None
+        if gm and after.channel is not None:
+            self._schedule_empty_check(gm)  # bot moved: check the new channel
         if gm and after.channel is None:
+            self._cancel_empty_check(gm)
             self._cancel_linger(gm)
             if gm.prefetch_task is not None and not gm.prefetch_task.done():
                 gm.prefetch_task.cancel()
@@ -2081,6 +2182,7 @@ class EpicBot(discord.Client):
                 vote.end_task.cancel()
         for gm in list(self.music_guilds.values()):
             self._cancel_linger(gm)
+            self._cancel_empty_check(gm)
             for task in (gm.prefetch_task, gm.play_task):
                 if task is not None and not task.done():
                     task.cancel()

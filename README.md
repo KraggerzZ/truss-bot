@@ -50,6 +50,10 @@ A free, open-source Discord bot for gaming and movie-night servers:
 - The bot lingers in the voice channel for ~5 minutes after the queue runs out (in case you
   queue something new), then leaves. Configurable via `VOICE_LINGER_SECONDS` in `.env`
   (0 = leave immediately). `/stop` always leaves at once.
+- If no one is in the voice channel anymore, the bot stops and leaves after
+  ~5 minutes (`VOICE_EMPTY_SECONDS`), even while a track or radio station
+  is still playing — the clock starts when the channel becomes empty and
+  resets if someone rejoins.
 
 ### Movie night
 
@@ -308,6 +312,7 @@ All configuration lives in `.env` (copy from `.env.example`):
 | `EPIC_COUNTRY`   | `US`           | Store country (US gives the most complete list).        |
 | `FFMPEG_PATH`    | auto-detected  | Path to the ffmpeg binary (only if it's not on PATH).   |
 | `VOICE_LINGER_SECONDS` | `300`   | How long the bot stays in voice after the queue empties (0 = leave at once). |
+| `VOICE_EMPTY_SECONDS`   | `300`   | How long the bot keeps playing with no non-bot listeners before leaving. |
 
 Runtime settings (announcement channel, last announced games) are saved to
 `bot_config.json` automatically.
