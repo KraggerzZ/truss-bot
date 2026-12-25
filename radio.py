@@ -141,6 +141,9 @@ def _station_rank_key(st: RadioStation) -> tuple[int, int, int]:
 
 def parse_radio_stations(raw_items: list[dict], limit: int = 25) -> list[RadioStation]:
     """Filter, normalize, and deduplicate raw Radio Browser API results."""
+    if limit is not None and limit <= 0:
+        return []
+
     by_url: dict[str, RadioStation] = {}
     by_name_country: dict[tuple[str, str], RadioStation] = {}
 
@@ -197,7 +200,7 @@ def parse_radio_stations(raw_items: list[dict], limit: int = 25) -> list[RadioSt
         by_name_country[nc_key] = station
 
     results = list(by_name_country.values())
-    return results[:limit] if limit > 0 else results
+    return results[:limit] if limit is not None else results
 
 
 def score_radio_station(station: RadioStation, query: str) -> float:
@@ -245,12 +248,14 @@ def rank_radio_stations(
     limit: int = 10,
 ) -> list[RadioStation]:
     """Sort stations by relevance score, clickcount, and bitrate."""
+    if limit is not None and limit <= 0:
+        return []
     ranked = sorted(
         stations,
         key=lambda s: (score_radio_station(s, query), s.clickcount, s.bitrate),
         reverse=True,
     )
-    return ranked[:limit] if limit > 0 else ranked
+    return ranked[:limit] if limit is not None else ranked
 
 
 async def search_radio_stations(
@@ -265,6 +270,7 @@ async def search_radio_stations(
     cleaned = (query or "").strip()
     if not cleaned:
         raise RadioError("Give me a station name or genre to search for.")
+    limit = max(1, int(limit))
 
     country_code, country_name = normalize_country_filter(country)
     base_params = {

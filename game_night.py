@@ -87,7 +87,7 @@ _RATINGS_FLOORS = {"coop": (500, 100, 0), "party": (100, 30, 0),
                    "surprise": (100, 0)}
 _ORDERING = {"coop": "-rating", "party": "-rating", "surprise": "-added"}
 
-# Runtime tag-id cache: slug -> id (or slug itself if resolution fails).
+# Runtime tag-id cache: slug -> id.
 _tag_cache: dict = {}
 
 
@@ -140,9 +140,11 @@ async def _resolve_tag(api_key, slug):
                 best = t
         if best is not None:
             tag_id = best["id"]
+        # Only cache successful lookups: transient GameError failures must
+        # stay uncached so a later retry can succeed.
+        _tag_cache[slug] = tag_id
     except GameError as exc:
         log.warning("RAWG tag lookup failed for %s: %s", slug, exc)
-    _tag_cache[slug] = tag_id
     return tag_id
 
 
@@ -180,6 +182,12 @@ def _normalize_candidate(entry):
     released = entry.get("released") or ""
     year = released[:4] if len(released) >= 4 else ""
     rating = entry.get("rating")
+    # Prefer the permalink; fall back to the canonical RAWG page built from
+    # the slug (some list responses omit permalink).
+    url = entry.get("permalink")
+    if not url:
+        slug = entry.get("slug")
+        url = f"https://rawg.io/games/{slug}" if slug else ""
     return GameCandidate(
         rawg_id=entry.get("id"),
         name=name,
@@ -187,7 +195,7 @@ def _normalize_candidate(entry):
         rating=round(float(rating), 1) if rating else None,
         ratings_count=int(entry.get("ratings_count") or 0),
         blurb="",
-        url=entry.get("permalink") or "",
+        url=url,
         image=entry.get("background_image"),
         tags=[t.get("name") for t in (entry.get("tags") or [])
               if t.get("name")][:5],
@@ -434,7 +442,7 @@ def build_winner_embed(vote, winner, extras):
     idx = _idx_of(vote, winner)
     embed = discord.Embed(
         title=f"\U0001f3c6 {winner.name}" + (f" ({winner.year})" if winner.year else ""),
-        url=winner.url,
+        url=winner.url or None,
         color=COLOR_WINNER,
         description=(winner.blurb or extras.get("description")
                      or "No description available.")[:1000],
@@ -449,10 +457,11 @@ def build_winner_embed(vote, winner, extras):
     if winner.tags:
         fields.append(("\U0001f3f7\ufe0f Tags", ", ".join(winner.tags), False))
     links = []
-    if winner.browser:
-        links.append(f"[\u25b6\ufe0f Play in browser]({winner.url})")
-    else:
-        links.append(f"[RAWG page]({winner.url})")
+    if winner.url:
+        if winner.browser:
+            links.append(f"[\u25b6\ufe0f Play in browser]({winner.url})")
+        else:
+            links.append(f"[RAWG page]({winner.url})")
     if winner.website:
         links.append(f"[Official site]({winner.website})")
     elif extras.get("website"):
@@ -465,7 +474,8 @@ def build_winner_embed(vote, winner, extras):
     if image:
         embed.set_image(url=image)
     # RAWG's free tier requires attribution with an active link; the embed
-    # title already links to rawg.io, and this names the source explicitly.
+    # title already links to rawg.io when a url is available, and this names
+    # the source explicitly.
     source = "RAWG" if not winner.browser else "curated browser games"
     embed.set_footer(
         text=f"Data: {source} · game night vote · {_mode_label(vote)} · "
@@ -653,7 +663,6 @@ class GameWinnerView(discord.ui.View):
         self.vote = vote
         self.winner = winner
         self.extras = extras
-        now = datetime.now().astimezone()
         btn = discord.ui.Button(
             emoji="\U0001f4c5",
             style=discord.ButtonStyle.success,
@@ -662,7 +671,6 @@ class GameWinnerView(discord.ui.View):
         )
         btn.callback = self._schedule_cb
         self.add_item(btn)
-        self._suggested = suggest_default_when(now)
 
     async def _schedule_cb(self, interaction):
         vote = self.vote
@@ -673,7 +681,10 @@ class GameWinnerView(discord.ui.View):
                 "Only the person who started the vote (or a server admin) "
                 "can schedule game night.", ephemeral=True)
             return
+        # Compute the suggestion at click time so it always reflects the
+        # current day (a value captured at post time could already be stale).
+        suggested = suggest_default_when(datetime.now().astimezone())
         mode = "browser" if self.winner.browser else vote.mode
         modal = GameWhenModal(self.bot, vote.guild_id, self.winner.name,
-                              mode, vote.started_by, self._suggested)
+                              mode, vote.started_by, suggested)
         await interaction.response.send_modal(modal)

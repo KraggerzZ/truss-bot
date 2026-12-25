@@ -99,6 +99,9 @@ _UPDATE_TOKENS = {"update", "hotfix", "patch"}
 # Identical queries within this window reuse the last result (polite to
 # apibay, and repeated /torrent spam in one server can't hammer the API).
 _CACHE_TTL = 600
+# Hard cap on cached queries: once full, the entry with the oldest expiry
+# is evicted to make room for a new one.
+_CACHE_MAX_SIZE = 256
 
 # Info hashes are 40 hex chars (BTIH v1). apibay's "no results" placeholder
 # row uses an all-zero hash, which is rejected too.
@@ -296,9 +299,9 @@ async def _apibay_get(query: str, cat: int | None = None) -> list:
         params["cat"] = str(cat)
     timeout = aiohttp.ClientTimeout(total=12)
     last_error = None
-    for ua in _UAS:
-        try:
-            async with aiohttp.ClientSession(timeout=timeout) as session:
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        for ua in _UAS:
+            try:
                 async with session.get(APIBAY, params=params,
                                        headers={"User-Agent": ua}) as resp:
                     if resp.status == 429:
@@ -313,11 +316,11 @@ async def _apibay_get(query: str, cat: int | None = None) -> list:
                         raise TorrentError(
                             f"Torrent search failed (HTTP {resp.status}).")
                     data = await resp.json(content_type=None)
-            if isinstance(data, list):
-                return data
-            last_error = "unexpected payload"
-        except (aiohttp.ClientError, TimeoutError, ValueError) as exc:
-            last_error = repr(exc)
+                if isinstance(data, list):
+                    return data
+                last_error = "unexpected payload"
+            except (aiohttp.ClientError, TimeoutError, ValueError) as exc:
+                last_error = repr(exc)
     log.warning("apibay search failed for %r (cat=%s): %s", query, cat, last_error)
     raise TorrentError(
         "Couldn't reach The Pirate Bay right now — try again in a bit.")
@@ -497,11 +500,19 @@ async def fetch_torrents(query: str, now: float | None = None) -> list[TorrentHi
             hits = []
         if not hits:
             hits, repack_ok = await _repack_hits(query)
-        # Prune expired entries, then cache (including empty results, so a
-        # repeated doomed query doesn't re-hit the API).
-        for stale in [k for k, (exp, _) in _cache.items() if exp <= current]:
-            del _cache[stale]
-        _cache[key] = (current + _CACHE_TTL, hits)
+        # Cache empty results too when at least one source answered, so a
+        # repeated doomed query doesn't re-hit the API. But never cache an
+        # empty result when every source was unreachable (down != no
+        # results), so the next attempt can retry the sources.
+        if apibay_ok or repack_ok:
+            # Prune expired entries first.
+            for stale in [k for k, (exp, _) in _cache.items() if exp <= current]:
+                del _cache[stale]
+            # Then make room under the cap by evicting oldest expiries.
+            while len(_cache) >= _CACHE_MAX_SIZE and key not in _cache:
+                oldest = min(_cache, key=lambda k: _cache[k][0])
+                del _cache[oldest]
+            _cache[key] = (current + _CACHE_TTL, hits)
 
     if not hits:
         if not apibay_ok and not repack_ok:

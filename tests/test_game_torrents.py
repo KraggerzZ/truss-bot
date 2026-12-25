@@ -373,5 +373,71 @@ POST_HTML = ('<p>Repack Size: 4.1 GB</p>'
              '<a href="magnet:?xt=urn:btih:7CF4D7D93EF9BBB858F8B0FA78E4'
              'CDCD4EC89A09&amp;dn=hollow">magnet</a>')
 
+class TestTorrentCacheFixes(unittest.TestCase):
+    """Failed lookups must not be cached; the cache must stay bounded."""
+
+    def _snapshot_cache(self):
+        cache = game_torrents._cache
+        return dict(cache)
+
+    def _restore_all(self, saved_fns, saved_cache):
+        game_torrents._apibay_get, game_torrents._repack_search, game_torrents._repack_get = saved_fns
+        cache = game_torrents._cache
+        cache.clear()
+        cache.update(saved_cache)
+
+    def test_all_sources_down_not_cached(self):
+        saved_fns = (
+            game_torrents._apibay_get,
+            game_torrents._repack_search,
+            game_torrents._repack_get,
+        )
+        saved_cache = self._snapshot_cache()
+        game_torrents._cache.clear()
+
+        async def dead_apibay(*args, **kwargs):
+            raise TorrentError("down")
+
+        async def dead_repack_search(*args, **kwargs):
+            raise TorrentError("down")
+
+        try:
+            game_torrents._apibay_get = dead_apibay
+            game_torrents._repack_search = dead_repack_search
+            with self.assertRaises(TorrentError):
+                _run(fetch_torrents("outage game", now=1000.0))
+            self.assertNotIn("outage game", game_torrents._cache)
+        finally:
+            self._restore_all(saved_fns, saved_cache)
+
+    def test_cache_caps_at_256_evicting_oldest_expiry(self):
+        saved_fns = (
+            game_torrents._apibay_get,
+            game_torrents._repack_search,
+            game_torrents._repack_get,
+        )
+        saved_cache = self._snapshot_cache()
+        game_torrents._cache.clear()
+        game_torrents._cache["oldest"] = (1100.0, [])
+        for i in range(255):
+            game_torrents._cache["k{}".format(i)] = (1200.0 + i, [])
+
+        async def fake_apibay(*args, **kwargs):
+            return [_row("New Game", info_hash=HASH_A)]
+
+        async def fake_repack_search(*args, **kwargs):
+            return []
+
+        try:
+            game_torrents._apibay_get = fake_apibay
+            game_torrents._repack_search = fake_repack_search
+            _run(fetch_torrents("new game", now=1000.0))
+            self.assertEqual(len(game_torrents._cache), 256)
+            self.assertNotIn("oldest", game_torrents._cache)
+            self.assertIn("new game", game_torrents._cache)
+        finally:
+            self._restore_all(saved_fns, saved_cache)
+
+
 if __name__ == "__main__":
     unittest.main()

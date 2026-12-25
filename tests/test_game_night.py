@@ -281,5 +281,70 @@ class TestEmbeds(unittest.TestCase):
         self.assertIn("browser games", embed.footer.text)
 
 
+class TestGameNightFixes(unittest.TestCase):
+    """Transient upstream failures must never poison the tag cache."""
+
+    def test_resolve_tag_does_not_cache_transient_error(self):
+        game_night._tag_cache.clear()
+        calls = {"n": 0}
+
+        async def fake_rawg_get(*args, **kwargs):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise GameError("boom")
+            return {"results": [{"id": 6, "slug": "co-op", "language": "eng"}]}
+
+        original_rawg_get = game_night._rawg_get
+        game_night._rawg_get = fake_rawg_get
+        try:
+            first = asyncio.run(game_night._resolve_tag("k", "co-op"))
+            self.assertEqual(first, "co-op")
+            self.assertNotIn("co-op", game_night._tag_cache)
+
+            second = asyncio.run(game_night._resolve_tag("k", "co-op"))
+            self.assertEqual(second, 6)
+            self.assertEqual(game_night._tag_cache["co-op"], 6)
+        finally:
+            game_night._rawg_get = original_rawg_get
+            game_night._tag_cache.clear()
+
+    def test_normalize_candidate_slug_fallback(self):
+        cand = game_night._normalize_candidate(
+            {"id": 9, "name": "Test", "slug": "test-game"}
+        )
+        self.assertEqual(cand.url, "https://rawg.io/games/test-game")
+
+    def test_build_winner_embed_empty_url(self):
+        cand = GameCandidate(
+            rawg_id=9,
+            name="NoUrl",
+            year="2024",
+            rating=4.0,
+            ratings_count=10,
+            blurb="",
+            url="",
+        )
+        vote = GameVote(
+            guild_id=1,
+            channel_id=2,
+            started_by=3,
+            started_by_name="t",
+            mode="coop",
+            genre=None,
+            candidates=[cand],
+            votes={10: 0},
+        )
+        embed = build_winner_embed(
+            vote,
+            cand,
+            {"description": "d", "screenshots": [], "website": None},
+        )
+        self.assertFalse(embed.url)
+        for field in embed.fields:
+            self.assertNotIn("]( )", field.value)
+            self.assertNotIn("]()", field.value)
+            self.assertNotIn("[](", field.value)
+
+
 if __name__ == "__main__":
     unittest.main()

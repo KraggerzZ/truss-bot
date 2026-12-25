@@ -306,14 +306,15 @@ def parse_when(text, now):
     elif re.search(r"\bmidnight\b", s):
         hour, minute = 0, 0
     else:
-        # Bare hour (no am/pm): 13-23 is unambiguous 24h; 1-12 reads as PM.
+        # Bare hour (no am/pm): 13-23 is unambiguous 24h; 1-12 reads as PM
+        # (12 stays 12 = noon, not 24).
         bare = re.search(r"(?<!\d)(\d{1,2})(?!\d)", s)
         if bare and not re.search(r"\b\d{4}-\d{1,2}-\d{1,2}\b", s):
             val = int(bare.group(1))
             if 13 <= val <= 23:
                 hour, minute = val, 0
             elif 1 <= val <= 12:
-                hour, minute = val + 12, 0
+                hour, minute = (12 if val == 12 else val + 12), 0
     if hour is None:
         hour = DEFAULT_WATCH_HOUR
         minute = 0
@@ -513,6 +514,10 @@ class VoteView(discord.ui.View):
 
     def _make_vote_cb(self, index):
         async def vote_cb(interaction):
+            if interaction.guild is None:
+                await interaction.response.send_message(
+                    "This vote can only be used in a server.", ephemeral=True)
+                return
             vote = self.bot.movie_votes.get(interaction.guild.id)
             if vote is None or vote is not self.vote:
                 await interaction.response.send_message(
@@ -529,6 +534,10 @@ class VoteView(discord.ui.View):
         return vote_cb
 
     async def _end_cb(self, interaction):
+        if interaction.guild is None:
+            await interaction.response.send_message(
+                "This vote can only be used in a server.", ephemeral=True)
+            return
         vote = self.bot.movie_votes.get(interaction.guild.id)
         if vote is None or vote is not self.vote:
             await interaction.response.send_message(
@@ -655,7 +664,6 @@ class WinnerView(discord.ui.View):
         self.vote = vote
         self.winner = winner
         self.extras = extras
-        now = datetime.now().astimezone()
         btn = discord.ui.Button(
             emoji="\U0001f4c5",
             style=discord.ButtonStyle.success,
@@ -664,7 +672,6 @@ class WinnerView(discord.ui.View):
         )
         btn.callback = self._schedule_cb
         self.add_item(btn)
-        self._suggested = suggest_default_when(now)
 
     async def _schedule_cb(self, interaction):
         vote = self.vote
@@ -675,7 +682,10 @@ class WinnerView(discord.ui.View):
                 "Only the person who started the vote (or a server admin) "
                 "can schedule the watch night.", ephemeral=True)
             return
+        # Compute the suggestion at click time so it always reflects the
+        # current day (a value captured at post time could already be stale).
+        suggested = suggest_default_when(datetime.now().astimezone())
         modal = WhenModal(self.bot, vote.guild_id, self.winner.title,
                           vote.genre, self.extras, vote.started_by,
-                          self._suggested)
+                          suggested)
         await interaction.response.send_modal(modal)

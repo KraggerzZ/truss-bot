@@ -257,6 +257,15 @@ class BufferedStreamAudio(discord.AudioSource):
             self._process.kill()
         except Exception:
             pass
+        if self._process.stdout is not None:
+            try:
+                self._process.stdout.close()
+            except Exception:
+                pass
+        try:
+            self._process.wait(timeout=2)
+        except Exception:
+            pass
         if threading.current_thread() is not self._thread:
             self._thread.join(timeout=2.0)
 
@@ -656,23 +665,35 @@ def _evict_audio_cache(protect=None):
     just downloaded) is never evicted.
     """
     try:
-        files = [p for p in AUDIO_CACHE_DIR.iterdir()
-                 if p.is_file() and p.name.endswith((".webm", ".m4a", ".mp3", ".ogg", ".opus", ".flac"))]
-        total = sum(p.stat().st_size for p in files)
+        entries = []
+        with os.scandir(AUDIO_CACHE_DIR) as it:
+            for entry in it:
+                try:
+                    if not entry.is_file():
+                        continue
+                    if not entry.name.endswith((".webm", ".m4a", ".mp3", ".ogg", ".opus", ".flac")):
+                        continue
+                    st = entry.stat()
+                except OSError:
+                    continue
+                entries.append((entry.path, st.st_size, st.st_mtime))
+        total = sum(size for _, size, _ in entries)
         if total <= AUDIO_CACHE_MAX_BYTES:
             return
         now = time.time()
-        for p in sorted(files, key=lambda p: p.stat().st_mtime):
+        for path, size, mtime in sorted(entries, key=lambda e: e[2]):
             if total <= AUDIO_CACHE_MAX_BYTES:
                 break
-            if str(p) == str(protect) or now - p.stat().st_mtime < 60:
+            if path == str(protect) or now - mtime < 60:
                 continue
             try:
-                total -= p.stat().st_size
-                p.unlink()
-                sidecar = p.with_suffix(".json")
-                if sidecar.exists():
-                    sidecar.unlink()
+                os.unlink(path)
+                total -= size
+            except OSError:
+                continue
+            sidecar = os.path.splitext(path)[0] + ".json"
+            try:
+                os.unlink(sidecar)
             except OSError:
                 pass
     except OSError:
@@ -688,6 +709,11 @@ def _kill_stream_proc(track):
         except Exception:
             pass
     if proc is not None:
+        if proc.stdout is not None:
+            try:
+                proc.stdout.close()
+            except Exception:
+                pass
         try:
             proc.wait(timeout=2)
         except Exception:
@@ -930,10 +956,12 @@ def _spawn_stream_proc(url: str) -> subprocess.Popen:
     """Spawn a yt-dlp process streaming audio to stdout (for first-play).
 
     Using the yt-dlp CLI (same version as the venv) means stdout is a
-    plain pipe ffmpeg can consume, and stderr stays separate -- the
-    Python API's outtmpl "-" would dump audio into this process's
-    stdout instead. Audio starts on the first fragment, so the full
-    file transfer no longer gates playback on a slow link.
+    plain pipe ffmpeg can consume, and stderr is sent to /dev/null --
+    nobody reads it, so piping it would risk a full pipe buffer
+    deadlocking the child. The Python API's outtmpl "-" would dump audio
+    into this process's stdout instead. Audio starts on the first
+    fragment, so the full file transfer no longer gates playback on a
+    slow link.
     """
     return subprocess.Popen(
         [sys.executable, "-m", "yt_dlp",
@@ -943,7 +971,7 @@ def _spawn_stream_proc(url: str) -> subprocess.Popen:
          "--retries", "3", "--fragment-retries", "3",
          "--socket-timeout", "10", "--force-ipv4",
          "-o", "-", url],
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
     )
 
 
@@ -1215,8 +1243,10 @@ class EpicBot(discord.Client):
             log.info("Once-mode complete; closing the client.")
             await self.close()
             return
-        # Otherwise, start the hourly free-game check.
-        self.announcement_task = asyncio.create_task(self._watch_loop())
+        # Otherwise, start the hourly free-game check. Don't spawn a second
+        # loop on Discord reconnects.
+        if self.announcement_task is None or self.announcement_task.done():
+            self.announcement_task = asyncio.create_task(self._watch_loop())
 
     async def on_guild_join(self, guild):
         await self._sync_commands([guild])
@@ -1725,15 +1755,6 @@ class EpicBot(discord.Client):
                 # First-play fast path: stream audio from yt-dlp so the
                 # first fragment (not the full download) gates playback.
                 # Prefetched / cached tracks skip this and use the file.
-                # Spotify tracks need their YouTube match first.
-                if not track.url and track.spotify_meta is not None:
-                    try:
-                        yt_url, yt_dur, _ = await _match_spotify_track_on_youtube(track.spotify_meta)
-                        track.url = yt_url
-                        if not track.duration and yt_dur:
-                            track.duration = yt_dur
-                    except Exception:
-                        pass  # download path retries and reports the error
                 stream_proc = await _try_stream_track(track) if not track.filepath else None
                 if stream_proc is not None:
                     async with gm.lock:
@@ -1944,7 +1965,7 @@ class EpicBot(discord.Client):
         if not TMDB_API_KEY:
             raise MovieError(
                 "Movie night needs a free TMDb API key: register at "
-                "https://www.themoviedb.org/settings/api, add "
+                "https://www.themoviedb.org/settings/api, "
                 "put your key in the bot's .env file as TMDB_API_KEY and restart the bot."
             )
         await interaction.response.defer()

@@ -306,5 +306,15 @@ class TestEmbeds(unittest.TestCase):
                             for f in embed.fields))
 
 
+class TestParseWhenEdgeCases(unittest.TestCase):
+    """Bare 24h-hour tokens must default to noon, never midnight."""
+
+    def test_bare_12_resolves_to_noon(self):
+        result = parse_when("friday 12", NOW)
+        self.assertEqual(result, datetime(2026, 12, 18, 12, 0, tzinfo=timezone.utc))
+        self.assertEqual(result.hour, 12)
+        self.assertEqual(result.day, 18)
+
+
 if __name__ == "__main__":
     unittest.main()
